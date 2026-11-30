@@ -32,6 +32,14 @@ using Done = std::monostate;
 struct UserInfo { qint64 uid = 0; QString name; };
 enum class UserModeration { Block, Mute, AppointAdmin };
 enum class ClassicPkOp { Precheck, Join, Cancel, Info, Exit, ReadContinuous, SetContinuous };
+// 8.15 native universalInteract, deliberately separate from legacy VideoConnection/*.
+enum class VideoLinkOp { Invite, Accept, Reject, Cancel, Leave, Info };
+struct VideoLinkCommand {
+    VideoLinkOp operation = VideoLinkOp::Invite;
+    qint64 uid = 0, roomId = 0, peerUid = 0;
+    QString bizSessionId;
+    int source = 0;
+};
 struct AreaInfo { int id = 0; int parentId = 0; QString name; QString parentName; };
 struct RoomInfo {
     qint64 roomId = 0;
@@ -77,6 +85,7 @@ Request room(qint64 uid, qint64 timestampSeconds);
 Request preLive(qint64 timestampSeconds);
 Request classicPk(ClassicPkOp operation, qint64 uid, qint64 roomId, qint64 pkId, bool continuous,
                   const QByteArray &csrf, qint64 timestampSeconds);
+Request videoLink(const VideoLinkCommand &, const QByteArray &csrf, qint64 timestampSeconds);
 Request danmuInfo(qint64 roomId, qint64 timestampSeconds);
 bool validDanmakuText(const QString &text);
 Request sendDanmaku(qint64 roomId, const QString &text, const QByteArray &csrf, const QDateTime &sentAt);

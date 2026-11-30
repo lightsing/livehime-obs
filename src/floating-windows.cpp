@@ -987,6 +987,10 @@ struct FloatingWindows::Impl {
             int chatCount = 0;
             for (auto v : b) {
                 const auto event = v.toObject();
+                // RTC grants contain private join_token credentials. They must
+                // never enter chat history, display models, or diagnostics.
+                if (event.value("cmd").toString().section(':', 0, 0) == "UNIVERSAL_INTERACT_JOIN")
+                    continue;
                 const qint64 n = QJsonDocument(event).toJson(QJsonDocument::Compact).size();
                 if (n > 256 * 1024)
                     continue;

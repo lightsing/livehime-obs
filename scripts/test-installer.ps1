@@ -59,6 +59,8 @@ $legacyData = 'data/obs-plugins/livehime-obs'
 $runtimePaths = @(
     'livehime-obs.dll',
     "$pluginData/livehime-update-helper.exe",
+    "$pluginData/rtc/livehime-video-link-rtc-host.exe",
+    "$pluginData/rtc/obs-frontend-api.dll",
     "$pluginData/locale/en-US.ini",
     "$pluginData/locale/zh-CN.ini",
     "$pluginData/qt-plugins/tls/qschannelbackend.dll"
@@ -66,6 +68,8 @@ $runtimePaths = @(
 $zipPathMap = @{
     'livehime-obs.dll' = 'obs-plugins/64bit/livehime-obs.dll'
     'data/livehime-update-helper.exe' = 'data/obs-plugins/livehime-obs/livehime-update-helper.exe'
+    'data/rtc/livehime-video-link-rtc-host.exe' = 'data/obs-plugins/livehime-obs/rtc/livehime-video-link-rtc-host.exe'
+    'data/rtc/obs-frontend-api.dll' = 'data/obs-plugins/livehime-obs/rtc/obs-frontend-api.dll'
     'data/locale/en-US.ini' = 'data/obs-plugins/livehime-obs/locale/en-US.ini'
     'data/locale/zh-CN.ini' = 'data/obs-plugins/livehime-obs/locale/zh-CN.ini'
     'data/qt-plugins/tls/qschannelbackend.dll' = 'data/obs-plugins/livehime-obs/qt-plugins/tls/qschannelbackend.dll'

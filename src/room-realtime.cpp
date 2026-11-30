@@ -309,7 +309,7 @@ void RoomRealtime::sendDanmaku(const QString &text) {
         }
         classicPkUnlocked_ = true;
         emit classicPkAvailable();
-        emit danmakuSendFinished(true, QStringLiteral("已解锁，可在「停靠窗口」菜单中打开双人经典 PK。"));
+        emit danmakuSendFinished(true, QStringLiteral("已解锁，可在「停靠窗口」菜单中打开双人经典 PK 和视频连线。"));
         return;
     }
     sendingDanmaku_ = true;

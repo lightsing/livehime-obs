@@ -242,6 +242,52 @@ Request classicPk(ClassicPkOp op, qint64 uid, qint64 roomId, qint64 pkId, bool c
     }
     return {"GET", withQuery(url, params), {}, sign ? serialize(p) : QByteArray{}, {}, changesState};
 }
+Request videoLink(const VideoLinkCommand &command, const QByteArray &csrf, qint64 now)
+{
+    switch (command.operation) {
+    case VideoLinkOp::Invite: case VideoLinkOp::Accept: case VideoLinkOp::Reject: case VideoLinkOp::Cancel: case VideoLinkOp::Leave: case VideoLinkOp::Info: break;
+    default: return {};
+    }
+    if (command.uid <= 0 || command.roomId <= 0 || csrf.isEmpty() || command.source < 0 ||
+        command.bizSessionId.toUtf8().size() > 512 || unsafeBytes(command.bizSessionId.toUtf8())) return {};
+    auto p = common(now);
+    QString path;
+    if (command.operation == VideoLinkOp::Invite) {
+        if (command.peerUid <= 0 || command.peerUid == command.uid) return {};
+        path = QStringLiteral("/xlive/app-blink/v2/universalInteract/Connect");
+        p["peer_uid"] = QByteArray::number(command.peerUid);
+        p["business_label"] = "universal_multi_conn";
+        p["cancel_current"] = "0";
+        // Native default source (no recommendation/friend/history attribution).
+        p["invited_type"] = "";
+        p["invited_type_label"] = "";
+    } else if (command.operation == VideoLinkOp::Info) {
+        if (command.bizSessionId.isEmpty()) return {};
+        path = QStringLiteral("/xlive/app-blink/v2/universalInteract/UniversalInfo");
+        p["biz_session_id"] = command.bizSessionId.toUtf8();
+        p["room_id"] = QByteArray::number(command.roomId);
+    } else if (command.operation == VideoLinkOp::Leave) {
+        if (command.bizSessionId.isEmpty()) return {};
+        path = QStringLiteral("/xlive/app-blink/v1/universalInteract/Quit");
+        p["biz_session_id"] = command.bizSessionId.toUtf8();
+    } else {
+        if (command.peerUid <= 0 || command.peerUid == command.uid ||
+            (command.operation != VideoLinkOp::Cancel && command.bizSessionId.isEmpty())) return {};
+        path = QStringLiteral("/xlive/app-blink/v1/universalInteract/Handle");
+        p["peer_uid"] = QByteArray::number(command.peerUid);
+        p["biz_session_id"] = command.bizSessionId.toUtf8();
+        p["action"] = command.operation == VideoLinkOp::Accept ? "1" :
+                        command.operation == VideoLinkOp::Reject ? "2" : "3";
+        p["action_type"] = command.operation == VideoLinkOp::Cancel ? "0" : "1";
+        p["source"] = QByteArray::number(command.source);
+    }
+    // secret.dll RVAs 3fb1a0/3e48b0/3e6c10: sign, then CSRF, POST.
+    auto params = signedParams(p);
+    addCsrf(params, csrf);
+    if (command.operation == VideoLinkOp::Info)
+        return {"GET", withQuery(QString::fromLatin1(LiveApi) + path, params), {}, serialize(p)};
+    return {"POST", QUrl(QString::fromLatin1(LiveApi) + path), serialize(params), serialize(p), {}, true};
+}
 Request danmuInfo(qint64 roomId, qint64 now)
 {
     auto p = common(now);

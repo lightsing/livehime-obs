@@ -32,6 +32,7 @@ public:
     void stopLive(qint64 roomId, Callback<Done> callback);
     void classicPk(ClassicPkOp operation, qint64 uid, qint64 roomId, qint64 pkId, bool continuous,
                    Callback<QJsonObject> callback);
+    void videoLink(const VideoLinkCommand &, Callback<QJsonObject> callback);
     QNetworkReply *sendDanmaku(qint64 roomId, const QString &text, Callback<Done> callback);
     QNetworkReply *moderateUser(UserModeration action, qint64 anchorId, qint64 roomId, qint64 targetUid,
                                 const QString &message, int durationHours, Callback<Done> callback);
@@ -58,5 +59,6 @@ private:
     quint64 generation_ = 0;
     QByteArray deviceId_;
     bool validated_ = false;
+    qint64 validatedUid_ = 0, validatedRoom_ = 0;
 };
 } // namespace livehime

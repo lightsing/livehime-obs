@@ -8,6 +8,7 @@
 #include "room-dock.hpp"
 #include "room-realtime.hpp"
 #include "update-controller.hpp"
+#include "video-link-host.hpp"
 #include <QAction>
 #include <QCoreApplication>
 #include <QDialogButtonBox>
@@ -49,6 +50,8 @@ QPointer<QDialog> updateSettings;
 QPointer<livehime::ErrorReports> errors;
 QPointer<QAction> pkAction;
 QPointer<livehime::ClassicPkWindow> pkWindow;
+QPointer<QAction> videoAction;
+QPointer<livehime::VideoLinkHost> videoHost;
 std::array<QPointer<QDockWidget>, FloatingWindows::DockCount> realtimeDocks;
 bool waitingForFrontend = false;
 bool frontendValid = true;
@@ -103,6 +106,8 @@ void openClassicPk(QWidget *window) {
     pkWindow->activateWindow();
 }
 void removeClassicPk() {
+    delete videoAction.data();
+    delete videoHost.data();
     delete pkAction.data();
     delete pkWindow.data();
 }
@@ -271,6 +276,23 @@ void createRoomDock() {
     realtime = new livehime::RoomRealtime(controller, dockContainer);
     QObject::connect(controller, &livehime::LiveController::problem, errors, &livehime::ErrorReports::report);
     QObject::connect(realtime, &livehime::RoomRealtime::problem, errors, &livehime::ErrorReports::report);
+    auto enableVideo = [window] {
+        if (!controller || !realtime || !realtime->classicPkUnlocked()) return;
+        if (!videoHost) videoHost = new livehime::VideoLinkHost(controller, realtime, errors, window, dockContainer);
+        if (videoAction) videoAction->setVisible(true);
+    };
+    // Register signaling as soon as the shared persisted gate is unlocked;
+    // incoming invitations do not depend on opening a window beforehand.
+    QObject::connect(realtime, &livehime::RoomRealtime::classicPkAvailable, realtime, enableVideo);
+    if (auto *menu = window->findChild<QMenu *>(QStringLiteral("menuDocks"))) {
+        videoAction = menu->addAction(QStringLiteral("B站 · 视频连线"));
+        videoAction->setVisible(realtime->classicPkUnlocked());
+        QObject::connect(videoAction, &QAction::triggered, realtime, [enableVideo] {
+            enableVideo();
+            if (videoHost) videoHost->show();
+        });
+    }
+    enableVideo();
     if (auto *menu = window->findChild<QMenu *>(QStringLiteral("menuDocks"))) {
         pkAction = menu->addAction(QStringLiteral("B站 · 双人经典 PK"));
         pkAction->setVisible(realtime->classicPkUnlocked());

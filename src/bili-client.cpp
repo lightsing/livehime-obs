@@ -121,6 +121,7 @@ BiliClient::BiliClient(QObject *parent) : QObject(parent), manager_(new QNetwork
 BiliClient::~BiliClient() { cancelRequests(); }
 void BiliClient::cancelRequests()
 {
+    validatedUid_ = validatedRoom_ = 0;
     ++generation_;
     const auto pending = pending_;
     pending_.clear();
@@ -313,6 +314,16 @@ void BiliClient::classicPk(ClassicPkOp op, qint64 uid, qint64 room, qint64 pkId,
     const auto request = protocol::classicPk(op, uid, room, pkId, continuous, csrf(), now());
     send(request, std::move(callback), nullptr, false, false, op == ClassicPkOp::Info);
 }
+void BiliClient::videoLink(const VideoLinkCommand &command, Callback<QJsonObject> callback)
+{
+    if (const auto error = sessionError()) { callback(*error); return; }
+    if (command.uid != validatedUid_ || command.roomId != validatedRoom_ || validatedRoom_ <= 0) {
+        callback(inputError(QStringLiteral("视频连线只适用于当前已验证账号的直播间。"))); return;
+    }
+    const auto request = protocol::videoLink(command, csrf(), now());
+    if (request.url.isEmpty()) { callback(inputError(QStringLiteral("视频连线请求参数无效。"))); return; }
+    send(request, std::move(callback));
+}
 
 QNetworkReply *BiliClient::fetchRealtime(const protocol::Request &request, Callback<QJsonObject> callback)
 {
@@ -332,12 +343,14 @@ void BiliClient::cancelRealtime(QNetworkReply *reply)
 void BiliClient::validateSession(Callback<UserInfo> callback)
 {
     validated_ = false;
+    validatedUid_ = validatedRoom_ = 0;
     if (jar_->values().isEmpty()) { callback(ApiError{ApiError::Kind::Authentication, QStringLiteral("没有可验证的扫码会话。")}); return; }
     send(protocol::nav(now()),
         [this, callback = std::move(callback)](Result<QJsonObject> result) mutable {
         if (auto *error = std::get_if<ApiError>(&result)) { callback(*error); return; }
         auto user = protocol::parseUser(std::get<QJsonObject>(result));
         validated_ = std::holds_alternative<UserInfo>(user);
+        if (validated_) validatedUid_ = std::get<UserInfo>(user).uid;
         callback(std::move(user));
     });
 }
@@ -345,10 +358,11 @@ void BiliClient::fetchRoom(qint64 uid, Callback<RoomInfo> callback)
 {
     if (const auto error = sessionError()) { callback(*error); return; }
     if (uid <= 0) { callback(inputError(QStringLiteral("账号 UID 无效。"))); return; }
-    send(protocol::room(uid, now()), [this, callback = std::move(callback)](Result<QJsonObject> result) mutable {
+    send(protocol::room(uid, now()), [this, uid, callback = std::move(callback)](Result<QJsonObject> result) mutable {
         if (auto *error = std::get_if<ApiError>(&result)) { callback(*error); return; }
         auto room = protocol::parseRoom(std::get<QJsonObject>(result));
         if (auto *error = std::get_if<ApiError>(&room)) { callback(*error); return; }
+        if (uid == validatedUid_) validatedRoom_ = std::get<RoomInfo>(room).roomId;
         // GetInfo does not provide the current cover/audit/intercept contract.
         send(protocol::preLive(now()), [room = std::get<RoomInfo>(room), callback = std::move(callback)](Result<QJsonObject> pre) mutable {
             if (auto *error = std::get_if<ApiError>(&pre)) { callback(protocol::preLiveFailure(room, *error)); return; }

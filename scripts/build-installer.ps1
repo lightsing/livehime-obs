@@ -31,6 +31,8 @@ New-Item -ItemType Directory -Force -Path $stage, $OutputDirectory | Out-Null
 $runtimeFiles = @(
     'obs-plugins/64bit/livehime-obs.dll',
     'data/obs-plugins/livehime-obs/livehime-update-helper.exe',
+    'data/obs-plugins/livehime-obs/rtc/livehime-video-link-rtc-host.exe',
+    'data/obs-plugins/livehime-obs/rtc/obs-frontend-api.dll',
     'data/obs-plugins/livehime-obs/locale/en-US.ini',
     'data/obs-plugins/livehime-obs/locale/zh-CN.ini',
     'data/obs-plugins/livehime-obs/qt-plugins/tls/qschannelbackend.dll'
