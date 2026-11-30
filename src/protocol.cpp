@@ -293,6 +293,8 @@ Request videoLinkFriends(const QString &cursor, const QByteArray &csrf, qint64 n
     if (csrf.isEmpty() || cursor.toUtf8().size() > 512 || unsafeBytes(cursor.toUtf8())) return {};
     // 8.15 secret 0x3eadb0: common parameters, session_id cursor, existing
     // signature routine, CSRF, then the normal authenticated read-only GET.
+    // Transport: 3eb00f method=0 -> 3e9db0/413660 -> +98 in 413930 ->
+    // 41439f/5a6040 -> 5a634f table 113df18[0] -> literal GET at 5a6376.
     auto p = common(now);
     p["session_id"] = cursor.toUtf8();
     auto params = signedParams(p);

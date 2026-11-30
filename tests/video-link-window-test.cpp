@@ -203,6 +203,10 @@ int main(int argc, char **argv)
     check(!window.selectedCrop().isValid() && !invite->isEnabled() && crops.isEmpty(),
           "centered default is a draft until explicit confirm");
     confirm->click();
+    check(crops.size() == 1 && confirm->text() == QStringLiteral("已确定") && !confirm->isEnabled(),
+          "confirm publishes one explicit crop and visibly disables the completed action");
+    confirm->click();
+    check(crops.size() == 1, "repeated confirmation cannot republish an unchanged selection");
     aspect(window.selectedCrop(), QSize(1920, 1080), 5.0 / 4);
     const QRectF nativeLandscape(285.0 / 1920, 0, 1350.0 / 1920, 1);
     check(window.selectedCrop() == nativeLandscape && invite->isEnabled(),
@@ -216,6 +220,8 @@ int main(int argc, char **argv)
     window.setCaptureAspectRatio(QSize(640, 720));
     const auto beforeKey = window.selectedCrop();
     key(canvas, Qt::Key_Right);
+    check(confirm->isEnabled() && confirm->text() == QStringLiteral("确定"),
+          "moving the crop restores the explicit confirmation action");
     check(window.selectedCrop() == beforeKey, "editing leaves active shared crop unchanged until confirm");
     const auto draftLabel = selection->text();
     window.setCaptureAspectRatio({});
@@ -259,7 +265,8 @@ int main(int argc, char **argv)
     window.setCaptureAspectRatio({});
     check(selection->text() == pendingDrag, "absent update preserves completed drag proposal");
     cancel->click();
-    check(selection->text().contains(QStringLiteral("已确认")) && window.selectedCrop() == beforeDrag,
+    check(selection->text().contains(QStringLiteral("已确认")) && window.selectedCrop() == beforeDrag &&
+              !confirm->isEnabled() && confirm->text() == QStringLiteral("已确定"),
           "cancel restores prior approved position");
     mouse(canvas, QEvent::MouseButtonPress, center);
     mouse(canvas, QEvent::MouseMove, center + QPointF(25, 0));
@@ -285,7 +292,8 @@ int main(int argc, char **argv)
     confirm->click();
     check(near(window.selectedCrop().y(), 74.0 / 1280), "portrait fixed frame moves vertically in original pixels");
     window.setProgramPreview(preview(QSize(1080, 1080)));
-    check(!window.selectedCrop().isValid(), "Program aspect change clears approval");
+    check(!window.selectedCrop().isValid() && confirm->isEnabled() && confirm->text() == QStringLiteral("确定"),
+          "Program aspect change clears stale approval and restores explicit confirmation");
     confirm->click();
     check(near(window.selectedCrop().width() * 1080, 675) && near(window.selectedCrop().x() * 1080, 202),
           "square Program uses vertical native ratio with integer size and floor centering");
@@ -309,7 +317,7 @@ int main(int argc, char **argv)
     check(!window.selectedCrop().isValid() && !confirm->isEnabled(),
           "unrepresentable subpixel RTC crop suspends sharing rather than changing authorized bounds");
     window.setCaptureAspectRatio(QSize(4, 3));
-    check(window.selectedCrop() == beforeExtreme && confirm->isEnabled(),
+    check(window.selectedCrop() == beforeExtreme && !confirm->isEnabled() && confirm->text() == QStringLiteral("已确定"),
           "representable RTC update restores consent after extreme template without permanently killing selection");
     if (!screenshot.isEmpty())
         check(window.grab().save(screenshot), "save screenshot");
@@ -324,6 +332,47 @@ int main(int argc, char **argv)
     check(previews == beforeShow + 1, "reopening asks for fresh preview");
     window.setPreviewError(QStringLiteral("预览失败，请重试"));
     check(!confirm->isEnabled(), "preview failure cannot approve stale content");
+    {
+        QList<Call> coldCalls;
+        VideoLinkSession coldSession([&](const VideoLinkCommand &command, Callback<QJsonObject> done) {
+            coldCalls.append({command, std::move(done)});
+        });
+        coldSession.setContext(20, 7, 123, false);
+        coldSession.receive({invitation("cold-first")});
+        const auto coldEpoch = coldSession.contextVersion();
+        const auto coldInvitation = coldSession.invitationText();
+        VideoLinkWindow coldWindow(&coldSession, nullptr);
+        coldWindow.show();
+        QApplication::processEvents();
+        coldWindow.setTransportStatus(false, QStringLiteral("正在准备视频连线组件…"));
+        coldWindow.setProgramPreview(preview(QSize(1920, 1080)));
+        auto *coldAccept = child<QPushButton>(coldWindow, "videoLinkAccept");
+        auto *coldRetry = child<QPushButton>(coldWindow, "videoLinkRuntime");
+        child<QPushButton>(coldWindow, "videoLinkCropConfirm")->click();
+        int retries = 0;
+        QObject::connect(&coldWindow, &VideoLinkWindow::runtimeSetupRequested, &coldWindow, [&] {
+            ++retries;
+            if (retries == 1) coldWindow.setTransportStatus(false, QStringLiteral("准备失败，请重试。"));
+            else {
+                coldWindow.setTransportStatus(true, {});
+                coldSession.setContext(20, 7, 123, true);
+            }
+        });
+        check(coldSession.phase() == VideoLinkSession::Phase::Incoming && !coldAccept->isEnabled() &&
+                  coldRetry->isVisibleTo(&coldWindow), "cold first invitation exposes runtime retry before acceptance");
+        coldRetry->click();
+        check(retries == 1 && coldRetry->isVisibleTo(&coldWindow) && coldCalls.isEmpty(),
+              "failed preparation preserves incoming invitation and retry without signaling");
+        coldRetry->click();
+        check(retries == 2 && coldAccept->isEnabled() && coldCalls.isEmpty() &&
+                  coldSession.contextVersion() == coldEpoch && coldSession.invitationText() == coldInvitation &&
+                  coldSession.peerUid() == 8 && coldWindow.selectedMicrophoneUuid().isEmpty(),
+              "ready retry wakes explicit acceptance in the same invitation without microphone or automatic Accept");
+        coldAccept->click();
+        check(coldCalls.size() == 1 && coldCalls.first().command.operation == VideoLinkOp::Accept &&
+                  coldCalls.first().command.bizSessionId == "cold-first",
+              "only explicit cold invitation acceptance sends the original session identity");
+    }
     auto *accept = child<QPushButton>(window, "videoLinkAccept");
     auto *leave = child<QPushButton>(window, "videoLinkLeave");
     int leaves = 0;

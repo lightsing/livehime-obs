@@ -28,7 +28,8 @@ private:
     Read read_;
     QList<Entry> entries_;
     QSet<QString> cursors_;
-    QString cursor_, error_;
+    QString cursor_, error_, paginationWarning_;
+    int skippedRows_ = 0;
     quint64 account_ = 0, generation_ = 0;
     qint64 uid_ = 0, room_ = 0;
     bool allowed_ = false, pending_ = false, end_ = true, loaded_ = false;

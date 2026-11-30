@@ -37,15 +37,15 @@ public:
     QString invitationText() const { return invitation_; }
 signals:
     void changed();
-    // Original 8.15 UNIVERSAL_INTERACT_JOIN data, including rtc_channel_id,
-    // uid and join_token. Never format or log this payload.
+    // Validated native JOIN config with its outer stream_control/biz_extra.
+    // Token bytes are preserved; never format or log this payload.
     void joinGranted(const QJsonObject &data);
     void captureFormatChanged(const QJsonObject &streamControl);
     void leaveRequested();
     void problem(const PluginIssue &issue);
 private:
     bool online() const { return uid_ > 0 && room_ > 0; }
-    void command(VideoLinkOp);
+    void command(VideoLinkOp, const QString &finishedDetail = {});
     void finish(const QString &detail, bool uncertain = false);
     void tryJoin();
     void readRoster();

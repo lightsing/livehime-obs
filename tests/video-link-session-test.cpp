@@ -2,6 +2,7 @@
 #include "video-link-capture-format.hpp"
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <QJsonDocument>
 #include <QUrlQuery>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +33,41 @@ QJsonObject selfOnlyRoster(const QString &session) {
     auto result = roster(session);
     result["members"] = QJsonArray{QJsonObject{{"uid", 7}, {"room_id", 123}}};
     return result;
+}
+Result<QJsonObject> nativeResponse(const QString &session)
+{
+    // Exact 8.15 e16d0 wire paths, through the production HTTP envelope parser.
+    // These are offline fixtures; their opaque credential is never used by RTC.
+    auto bytes = QByteArrayLiteral(R"({"code":0,"message":"0","data":{"interact_join_message":{
+        "config":{"uid":7,"rtc_channel_id":"native-rtc-channel","join_token":"opaque+/=:signed bytes",
+            "biz_label":"universal_multi_conn","biz_session_id":"native-session","enable_video":true,
+            "enable_audio":true,"enable_external_video_capture":true,"wait_remote_timeout":20},
+        "biz_extra":{"interact_scene":1},"stream_control":{"pub_sub_control":{}},"reconnect":false}}})");
+    bytes.replace("native-session", session.toUtf8());
+    return protocol::envelope(bytes);
+}
+QJsonObject nativePush(const QString &session)
+{
+    const auto response = nativeResponse(session);
+    check(std::holds_alternative<QJsonObject>(response), "raw native success envelope parsed");
+    return {{"cmd", "UNIVERSAL_INTERACT_JOIN:1"},
+        {"data", std::get<QJsonObject>(response).value("interact_join_message")}};
+}
+Result<QJsonObject> nativeRoster(const QString &session)
+{
+    auto bytes = QByteArrayLiteral(R"({"code":0,"message":"0","data":{
+        "biz_session_id":"native-session","business_label":"universal_multi_conn","interact_channel_id":"business-channel",
+        "version":1,"members_version":2,"session_status":1,"room_owner":8,
+        "members":[{"uid":7,"room_id":123,"join_time":1700000000},{"uid":8,"room_id":456,"join_time":1700000001}]}})");
+    bytes.replace("native-session", session.toUtf8());
+    return protocol::envelope(bytes);
+}
+void expireDeadline(VideoLinkSession &session)
+{
+    auto *deadline = session.findChild<QTimer *>(QStringLiteral("videoLinkDeadline"));
+    check(deadline && deadline->isSingleShot() && deadline->isActive(), "bounded admission deadline is armed");
+    deadline->stop();
+    check(QMetaObject::invokeMethod(deadline, "timeout", Qt::DirectConnection), "admission deadline delivered");
 }
 void waitForRosterRetry()
 {
@@ -115,6 +151,150 @@ int main(int argc, char **argv)
     calls.takeFirst().done(group);
     check(joins == beforeGroup && calls.isEmpty() && s.phase() == VideoLinkSession::Phase::Ended,
         "unconfirmed group snapshot never starts media or mutates another session");
+
+    // Native Handle/Connect success objects and broadcasts use nested config.
+    // Exercise event order through raw envelopes, including runtime setup before
+    // the click. A push or HTTP acknowledgement alone never starts publication.
+    QList<Call> nativeCalls;
+    VideoLinkSession native([&](const VideoLinkCommand &c, Callback<QJsonObject> done) {
+        nativeCalls.append({c, std::move(done)});
+    });
+    int nativeGrants = 0;
+    QObject::connect(&native, &VideoLinkSession::joinGranted, &native, [&](const QJsonObject &p) {
+        ++nativeGrants;
+        check(p.value("uid").toInteger() == 7 && p.value("biz_label").toString() == "universal_multi_conn" &&
+            p.value("rtc_channel_id").toString() == "native-rtc-channel" &&
+            p.value("join_token").toString() == "opaque+/=:signed bytes" && p.value("enable_video").toBool() &&
+            p.value("biz_extra").toObject().value("interact_scene").toInt() == 1 &&
+            p.value("stream_control").toObject().contains("pub_sub_control"),
+            "native config normalizes to media contract with exact opaque token and outer controls");
+    });
+    for (int order = 0; order < 4; ++order) {
+        const auto id = QStringLiteral("native-incoming-%1").arg(order);
+        native.setContext(quint64(order + 1), 7, 123, order != 2);
+        auto nativeInvitation = invitation(id);
+        if (order == 2) {
+            auto invitationData = nativeInvitation.value("data").toObject();
+            invitationData["room_id"] = 0; nativeInvitation["data"] = invitationData;
+        }
+        native.receive({nativeInvitation});
+        if (order == 2) {
+            native.receive({nativePush(id), nativePush(id)});
+            check(nativeCalls.isEmpty() && nativeGrants == order && !native.canAccept() && native.canReject(),
+                "matching pre-click JOIN remains private while runtime is unavailable");
+            native.setContext(quint64(order + 1), 7, 123, true);
+        }
+        native.accept(); native.accept();
+        check(nativeCalls.size() == 1 && nativeCalls.first().command.operation == VideoLinkOp::Accept,
+            "one user acceptance submits Handle once despite repeat clicks");
+        if (order == 1) native.receive({nativePush(id), nativePush(id)});
+        check(nativeCalls.size() == 1 && nativeGrants == order, "early grant awaits successful Handle acknowledgement");
+        nativeCalls.takeFirst().done(order == 0 ? nativeResponse(id) : Result<QJsonObject>{QJsonObject{}});
+        if (order == 3) {
+            check(nativeCalls.isEmpty() && native.message().contains(QStringLiteral("等待平台")),
+                "ack-first incoming call explains that genuine platform grant is still required");
+            auto unspecifiedRoomPush = nativePush(id);
+            auto unspecifiedRoomData = unspecifiedRoomPush.value("data").toObject();
+            unspecifiedRoomData["room_id"] = 0; unspecifiedRoomPush["data"] = unspecifiedRoomData;
+            native.receive({unspecifiedRoomPush});
+        }
+        native.accept();
+        check(nativeCalls.size() == 1 && nativeCalls.first().command.operation == VideoLinkOp::Info &&
+            nativeCalls.first().command.bizSessionId == id && nativeCalls.first().command.roomId == 123 && nativeGrants == order,
+            "every native delivery order requires exact owned roster with no duplicate Handle");
+        native.receive({nativePush(id)});
+        check(nativeCalls.size() == 1, "duplicate native push does not duplicate an in-flight roster read");
+        auto conflictingPush = nativePush(id);
+        auto conflictingData = conflictingPush.value("data").toObject();
+        auto conflictingConfig = conflictingData.value("config").toObject();
+        conflictingConfig["rtc_channel_id"] = "different-channel";
+        conflictingConfig["join_token"] = "different-opaque-token";
+        conflictingData["config"] = conflictingConfig; conflictingPush["data"] = conflictingData;
+        native.receive({conflictingPush});
+        check(nativeCalls.size() == 1, "conflicting channel/token cannot exchange candidate during scoped roster read");
+        nativeCalls.takeFirst().done(nativeRoster(id));
+        check(nativeGrants == order + 1 && native.phase() == VideoLinkSession::Phase::Joining,
+            "native Handle response or push admits only after consent acknowledgement and roster");
+        native.receive({nativePush(id), nativePush(id)}); native.accept();
+        check(nativeCalls.isEmpty() && nativeGrants == order + 1, "late native duplicates cannot republish or accept again");
+    }
+    native.setContext(10, 7, 123, true); native.invite(8);
+    nativeCalls.takeFirst().done(nativeResponse("native-connect"));
+    check(nativeCalls.size() == 1 && nativeCalls.first().command.operation == VideoLinkOp::Info,
+        "raw native Connect config also follows strict roster admission");
+    nativeCalls.takeFirst().done(nativeRoster("native-connect"));
+    check(nativeGrants == 5, "raw native outgoing grant reaches media contract");
+
+    native.setContext(11, 7, 123, true);
+    native.receive({nativePush("unscoped"), invitation("unscoped")}); native.accept();
+    nativeCalls.takeFirst().done(QJsonObject{});
+    check(nativeCalls.isEmpty() && nativeGrants == 5, "JOIN before a selected incoming invitation never becomes later consent");
+    expireDeadline(native);
+    check(nativeCalls.size() == 1 && nativeCalls.first().command.operation == VideoLinkOp::Leave &&
+        nativeCalls.first().command.bizSessionId == "unscoped" && native.message().contains(QStringLiteral("未在时限内收到")),
+        "accepted missing-grant timeout explains missing platform admission and releases only selected session");
+    nativeCalls.takeFirst().done(QJsonObject{});
+    native.receive({nativePush("unscoped"), invitation("unscoped")}); native.accept();
+    check(nativeCalls.isEmpty() && nativeGrants == 5 && native.phase() == VideoLinkSession::Phase::Ended &&
+        native.message().contains(QStringLiteral("未在时限内收到")), "timeout reason persists and late grant cannot revive expired consent");
+
+    // Malformed or foreign native config never falls back to an outer identity.
+    for (int invalid = 0; invalid < 16; ++invalid) {
+        const auto id = QStringLiteral("native-invalid-%1").arg(invalid);
+        native.setContext(quint64(20 + invalid), 7, 123, true); native.receive({invitation(id)}); native.accept();
+        auto push = nativePush(id); auto d = push.value("data").toObject(); auto config = d.value("config").toObject();
+        switch (invalid) {
+        case 0: config["uid"] = 99; break;
+        case 1: config["biz_session_id"] = "other-session"; break;
+        case 2: config["enable_video"] = 1; break;
+        case 3: config["enable_video"] = "true"; break;
+        case 4: config.remove("rtc_channel_id"); break;
+        case 5: config["join_token"] = ""; break;
+        case 6: d["uid"] = 99; break;
+        case 7: d["biz_session_id"] = "other-session"; break;
+        case 8: d["room_id"] = 999; break;
+        case 9: d["room_id"] = "invalid"; break;
+        case 10: config["room_id"] = 999; break;
+        case 11: config = {}; break;
+        case 12: d.remove("biz_extra"); break;
+        case 13: d["stream_control"] = QJsonArray{}; break;
+        case 14: d["biz_label"] = "another-business"; break;
+        case 15: config["enable_video"] = false; break;
+        }
+        d["config"] = config; push["data"] = d;
+        native.receive({push});
+        nativeCalls.takeFirst().done(QJsonObject{{"interact_join_message", d}});
+        check(nativeCalls.isEmpty() && nativeGrants == 5 && native.phase() == VideoLinkSession::Phase::WaitingJoin,
+            "wrong native scope malformed credentials and nonboolean video flags never produce roster/media");
+        native.cancel(); nativeCalls.takeFirst().done(QJsonObject{});
+    }
+    native.setContext(40, 7, 123, true); native.receive({invitation("native-wrong-peer")}); native.accept();
+    nativeCalls.takeFirst().done(nativeResponse("native-wrong-peer"));
+    auto wrongNativeRoster = std::get<QJsonObject>(nativeRoster("native-wrong-peer"));
+    wrongNativeRoster["members"] = QJsonArray{QJsonObject{{"uid", 7}, {"room_id", 123}}, QJsonObject{{"uid", 99}, {"room_id", 456}}};
+    nativeCalls.takeFirst().done(wrongNativeRoster);
+    check(nativeCalls.isEmpty() && nativeGrants == 5 && native.phase() == VideoLinkSession::Phase::Ended,
+        "genuine-shaped grant still cannot admit a different peer or issue unconfirmed Quit");
+
+    native.setContext(41, 7, 123, true); native.receive({invitation("native-timeout-pending")}); native.accept();
+    auto lateHandle = nativeCalls.takeFirst(); native.receive({nativePush("native-timeout-pending")});
+    expireDeadline(native); lateHandle.done(nativeResponse("native-timeout-pending")); native.accept();
+    check(nativeCalls.isEmpty() && nativeGrants == 5 && native.canLeave() && !native.canInvite() &&
+        native.message().contains(QStringLiteral("结果未能确认")), "unknown Handle timeout cannot republish retry Accept or infer success from early grant");
+    native.leave(); nativeCalls.takeFirst().done(QJsonObject{});
+    native.setContext(42, 7, 123, true); native.receive({invitation("native-timeout-roster")}); native.accept();
+    nativeCalls.takeFirst().done(nativeResponse("native-timeout-roster")); auto lateRoster = nativeCalls.takeFirst();
+    expireDeadline(native); lateRoster.done(nativeRoster("native-timeout-roster"));
+    check(nativeGrants == 5 && nativeCalls.size() == 1 && nativeCalls.first().command.operation == VideoLinkOp::Leave &&
+        native.message().contains(QStringLiteral("确认指定主播")), "roster timeout revokes candidate before late proof and explains missing peer confirmation");
+    nativeCalls.takeFirst().done(QJsonObject{});
+    native.setContext(43, 7, 123, true); native.receive({invitation("native-early-rejected"), nativePush("native-early-rejected")});
+    native.reject();
+    check(nativeCalls.size() == 1 && nativeCalls.first().command.operation == VideoLinkOp::Reject,
+        "reject after pre-click candidate sends only the explicit rejection");
+    nativeCalls.takeFirst().done(QJsonObject{});
+    native.receive({nativePush("native-early-rejected")}); native.accept();
+    check(nativeCalls.isEmpty() && nativeGrants == 5, "rejection retires early candidate without reading roster or publishing");
 
     // Independent outbound flows deliberately contain no self INVITATION echo.
     QList<Call> outbound;
@@ -269,6 +449,11 @@ int main(int argc, char **argv)
     formatSession.receive({QJsonObject{{"cmd", "UNIVERSAL_INTERACT_STREAM_CONTROL"}, {"data", update}}});
     check(formats.last() == updatedControl && sessionFormat.requested() == QSize(1280, 960),
           "active owned session immediately changes requested scene dimensions");
+    update["room_id"] = 0;
+    const auto beforeUnspecifiedRoom = formats.size();
+    formatSession.receive({QJsonObject{{"cmd", "UNIVERSAL_INTERACT_STREAM_CONTROL"}, {"data", update}}});
+    check(formats.size() == beforeUnspecifiedRoom + 1 && formats.last() == updatedControl,
+          "zero room sentinel preserves owned UID session and admitted stream-control compatibility");
     const int beforeForeignUpdate = formats.size(); update["uid"] = 99;
     formatSession.receive({QJsonObject{{"cmd", "UNIVERSAL_INTERACT_STREAM_CONTROL"}, {"data", update}}});
     check(formats.size() == beforeForeignUpdate, "foreign UID cannot hot-update capture template");

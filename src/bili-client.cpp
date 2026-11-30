@@ -200,7 +200,8 @@ QNetworkReply *BiliClient::send(const protocol::Request &draft, Callback<QJsonOb
 #if LIVEHIME_BETA_BUILD
     static const QSet<QString> operations{"nav", "startLive", "stopLive", "GetInfo", "PreLive", "getDanmuInfo",
         "sendmsg", "UpdatePreLiveInfo", "AddBlack", "AddSilentUser", "appoint", "queryContributionRank", "topListNew",
-        "pkPreCheck", "join", "cancel", "getInfoById", "exit", "autoMatchSwitchStatus", "updateAutoMatchSwitch"};
+        "pkPreCheck", "join", "cancel", "getInfoById", "exit", "autoMatchSwitchStatus", "updateAutoMatchSwitch",
+        "FriendList", "Handle", "Connect", "UniversalInfo"};
     auto operation = draft.url.fileName();
     if (!operations.contains(operation)) operation = QStringLiteral("other");
     QElapsedTimer timer;

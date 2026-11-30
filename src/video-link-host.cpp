@@ -11,10 +11,12 @@
 #include "video-link-runtime-acquisition.hpp"
 #include "rtc-host/runtime-manifest.hpp"
 #include <QDir>
+#include <QFileInfo>
 #include <QSettings>
 #include <QImage>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QRegularExpression>
 #include <QScopedValueRollback>
 #include <deque>
 
@@ -78,16 +80,18 @@ VideoLinkHost::VideoLinkHost(LiveController *controller, RoomRealtime *realtime,
         streamControl_ = control; updateCaptureFormat();
     });
     connect(session_, &VideoLinkSession::changed, this, [this] {
+        const bool incoming = session_->phase() == VideoLinkSession::Phase::Incoming;
+        const bool newIncoming = incoming && !incomingRuntimePrepared_;
+        incomingRuntimePrepared_ = incoming;
         updateFriendContext();
-        if (!session_->busy() && !pendingRuntime_.isEmpty() && !manualRuntime_) {
-            const auto root = pendingRuntime_; pendingRuntime_.clear(); runtimeDetails_ = pendingRuntimeDetails_;
-            pendingRuntimeDetails_.clear(); VideoLinkRtc::setRuntimeDirectory(root);
-        }
+        applyPendingRuntime();
         if (session_->phase() == VideoLinkSession::Phase::Incoming && realtime_ && realtime_->classicPkUnlocked()) {
             ensureWindow();
             // Incoming requests become visible; microphone/capture remain idle
             // until explicit crop selection and Accept.
             if (window_ && !window_->isVisible()) window_->show();
+            // An existing idle window may be reused for the first invitation.
+            prepareRuntime(newIncoming && !VideoLinkRtc::available());
         }
     });
     health_.setInterval(250);
@@ -126,7 +130,10 @@ void VideoLinkHost::sync()
     const bool unlocked = realtime_ && realtime_->classicPkUnlocked();
     const bool provider = unlocked && VideoLinkRtc::available(&reason);
     if (window_) {
-        if (!provider && acquisition_ && !acquisition_->status().isEmpty()) reason = acquisition_->status();
+        if (!provider && acquisition_ && !acquisition_->status().isEmpty()) {
+            const auto status = acquisition_->status();
+            reason = acquisition_->busy() || reason.isEmpty() || reason == status ? status : status + '\n' + reason;
+        }
         window_->setTransportStatus(provider, reason);
         window_->setRuntimeDetails(runtimeDetails_);
     }
@@ -138,7 +145,7 @@ void VideoLinkHost::sync()
 bool VideoLinkHost::friendReadAllowed() const
 {
     return controller_ && realtime_ && realtime_->classicPkUnlocked() && controller_->authenticated() &&
-        controller_->roomMatchesAccount() && controller_->hasRemoteSession() &&
+        controller_->roomMatchesAccount() &&
         controller_->state() != LiveController::State::Stopping && session_ && !session_->busy();
 }
 void VideoLinkHost::updateFriendContext()
@@ -169,11 +176,24 @@ void VideoLinkHost::ensureWindow()
     microphoneInventory_.start();
     const auto configured = preference.value("runtimeDirectory").toString();
     const auto automaticCache = controller_ ? QDir(controller_->storageDirectory()).filePath("rtc-cache") : QString{};
-    manualRuntime_ = !qEnvironmentVariableIsEmpty("LIVEHIME_RTC_RUNTIME_ROOT") ||
-        (!configured.isEmpty() && !automaticCache.isEmpty() && !QDir::fromNativeSeparators(configured).startsWith(QDir::fromNativeSeparators(automaticCache) + '/'));
+    const auto normalizedConfigured = QDir::cleanPath(QDir::fromNativeSeparators(configured));
+    const auto normalizedCache = QDir::cleanPath(QDir::fromNativeSeparators(automaticCache));
+    const QRegularExpression oldAutomatic(QStringLiteral("/rtc-cache/runtimes/[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+-[0-9a-f]{16}-[0-9a-f]{32}$"),
+                                           QRegularExpression::CaseInsensitiveOption);
+    const bool automatic = !automaticCache.isEmpty() &&
+        (normalizedConfigured.compare(normalizedCache, Qt::CaseInsensitive) == 0 ||
+         normalizedConfigured.startsWith(normalizedCache + '/', Qt::CaseInsensitive) ||
+         (!QFileInfo::exists(configured) && oldAutomatic.match(normalizedConfigured).hasMatch()));
+    manualRuntime_ = !qEnvironmentVariableIsEmpty("LIVEHIME_RTC_RUNTIME_ROOT") || (!configured.isEmpty() && !automatic);
     connect(window_, &VideoLinkWindow::runtimeSetupRequested, this, [this] {
-        if (session_->busy()) return;
-        manualRuntime_ = false; prepareRuntime();
+        if (!canChangeRuntime()) return;
+        if (!qEnvironmentVariableIsEmpty("LIVEHIME_RTC_RUNTIME_ROOT")) {
+            // The process override remains authoritative; Retry checks it again.
+            VideoLinkRtc::retryAvailability();
+            sync();
+            return;
+        }
+        manualRuntime_ = false; prepareRuntime(true);
     });
     connect(window_, &VideoLinkWindow::cropChanged, this, [this](QRectF crop) {
         if (!validCrop(crop)) {
@@ -231,9 +251,37 @@ void VideoLinkHost::updateMicrophone()
     activeMicrophoneUuid_ = selected ? available : QString{};
     rtc_->setMicrophoneEnabled(!activeMicrophoneUuid_.isEmpty());
 }
-void VideoLinkHost::prepareRuntime()
+bool VideoLinkHost::canChangeRuntime() const
 {
-    if (!window_ || !controller_ || !realtime_ || !realtime_->classicPkUnlocked() || session_->busy() || manualRuntime_) return;
+    // Incoming is signaling only: no Accept, JOIN, or media has been authorized.
+    // canReject also excludes an in-flight Reject while its phase is Incoming.
+    return session_ && !rtc_ && (!session_->busy() ||
+        (session_->phase() == VideoLinkSession::Phase::Incoming && session_->canReject()));
+}
+void VideoLinkHost::applyPendingRuntime()
+{
+    if (pendingRuntime_.isEmpty() || manualRuntime_ || !qEnvironmentVariableIsEmpty("LIVEHIME_RTC_RUNTIME_ROOT") || !canChangeRuntime()) return;
+    const auto root = pendingRuntime_;
+    pendingRuntime_.clear();
+    runtimeDetails_ = pendingRuntimeDetails_;
+    pendingRuntimeDetails_.clear();
+    // A cache-ready and a latest-ready callback may describe the same root.
+    // Re-checking it repeatedly would invalidate a running availability probe.
+    if (appliedRuntime_ != root) {
+        appliedRuntime_ = root;
+        VideoLinkRtc::setRuntimeDirectory(root);
+    }
+}
+void VideoLinkHost::prepareRuntime(bool retry)
+{
+    if (!window_ || !controller_ || !realtime_ || !realtime_->classicPkUnlocked() || !canChangeRuntime() || manualRuntime_ ||
+        !qEnvironmentVariableIsEmpty("LIVEHIME_RTC_RUNTIME_ROOT")) return;
+    if ((acquisition_ && acquisition_->busy()) || (runtimePreparationStarted_ && !retry)) return;
+    runtimePreparationStarted_ = true;
+    if (retry) {
+        appliedRuntime_.clear();
+        VideoLinkRtc::retryAvailability();
+    }
     if (!acquisition_) {
         VideoLinkRuntimeAcquisition::Options options;
         options.cacheDirectory = QDir(controller_->storageDirectory()).filePath("rtc-cache");
@@ -246,13 +294,13 @@ void VideoLinkHost::prepareRuntime()
                 QStringLiteral("当前组件：直播姬 %1（已验证缓存/兼容组件）。").arg(version);
             const auto completedDetails = !latest && acquisition_ && !acquisition_->busy() ? details + '\n' + acquisition_->status() : details;
             if (!manualRuntime_ && qEnvironmentVariableIsEmpty("LIVEHIME_RTC_RUNTIME_ROOT")) {
-                if (session_->busy()) { pendingRuntime_ = root; pendingRuntimeDetails_ = completedDetails; }
-                else { runtimeDetails_ = completedDetails; VideoLinkRtc::setRuntimeDirectory(root); }
+                pendingRuntime_ = root; pendingRuntimeDetails_ = completedDetails;
+                applyPendingRuntime();
             } else runtimeDetails_ = QStringLiteral("已准备已验证组件 %1；当前仍使用手动指定的目录。").arg(version);
             sync();
         });
         connect(acquisition_, &VideoLinkRuntimeAcquisition::failed, this, [this](const QString &reason) {
-            if (!runtimeDetails_.isEmpty()) runtimeDetails_ += '\n' + reason;
+            if (!runtimeDetails_.isEmpty() && !runtimeDetails_.contains(reason)) runtimeDetails_ += '\n' + reason;
             sync();
         });
     }

@@ -18,6 +18,33 @@ bool identifier(const QString &s)
     return !s.isEmpty() && s.size() <= 512 && std::none_of(s.begin(), s.end(), [](QChar c) { return c.isSpace() || c.category() == QChar::Other_Control; });
 }
 bool nativeVideo(const QJsonObject &data) { return data.value("biz_label").toString() == "universal_multi_conn"; }
+QJsonObject joinConfig(const QJsonObject &data)
+{
+    // 8.15 secret e16d0 and bililive dbfb40 read the same wire shape:
+    // interact_join_message/data -> config, plus outer stream_control/biz_extra.
+    // Flat data remains the internal media contract. Never invent credentials or
+    // combine conflicting identities from two different grant representations.
+    if (!data.contains("config")) return data;
+    if (!data.value("config").isObject()) return {};
+    auto config = data.value("config").toObject();
+    for (auto i = config.begin(); i != config.end(); ++i)
+        if (data.contains(i.key()) && data.value(i.key()) != i.value()) return {};
+    for (const auto &key : {"stream_control", "biz_extra"}) {
+        if (!data.value(key).isObject()) return {};
+        config.insert(key, data.value(key));
+    }
+    for (const auto &key : {"room_id", "trace_id", "reconnect"})
+        if (data.contains(key)) config.insert(key, data.value(key));
+    return config;
+}
+bool ownedRoom(const QJsonObject &data, qint64 room)
+{
+    if (!data.contains("room_id")) return true;
+    const auto explicitRoom = number(data.value("room_id"), -1);
+    // Native broadcasts may use zero for an unspecified room. This never
+    // establishes ownership: the scoped roster must still prove our live room.
+    return explicitRoom == 0 || explicitRoom == room;
+}
 constexpr int RosterRefreshMs = 10000;
 constexpr int WaitingRosterRetryMs = 2000;
 bool transientRosterFailure(const ApiError &error)
@@ -27,15 +54,23 @@ bool transientRosterFailure(const ApiError &error)
 }
 }
 
-VideoLinkSession::VideoLinkSession(Send send, QObject *parent) : QObject(parent), send_(std::move(send))
+VideoLinkSession::VideoLinkSession(Send send, QObject *parent)
+    : QObject(parent), send_(std::move(send)), deadline_(this), rosterTimer_(this)
 {
+    deadline_.setObjectName(QStringLiteral("videoLinkDeadline"));
     deadline_.setSingleShot(true);
     rosterTimer_.setSingleShot(true);
     connect(&rosterTimer_, &QTimer::timeout, this, &VideoLinkSession::readRoster);
     connect(&deadline_, &QTimer::timeout, this, [this] {
-        const bool release = media_ && !pending_ && !session_.isEmpty();
-        finish(QStringLiteral("本次连线等待已超时，请重新发起。"), pending_);
-        if (release) command(VideoLinkOp::Leave);
+        const bool waiting = phase_ == Phase::WaitingJoin;
+        const bool release = !pending_ && !session_.isEmpty() && (media_ || waiting);
+        const auto detail = waiting ? (pending_ ?
+            QStringLiteral("接受邀请的结果未能确认，请先核实或挂断本次连线后重试。") : grant_.isEmpty() ?
+            QStringLiteral("已接受邀请，但未在时限内收到平台视频准入，请重新发起连线。") :
+            QStringLiteral("已收到视频准入，但未能在时限内确认指定主播，请重新发起连线。")) :
+            QStringLiteral("本次连线等待已超时，请重新发起。");
+        finish(detail, pending_);
+        if (release) command(VideoLinkOp::Leave, detail);
     });
 }
 bool VideoLinkSession::canInvite() const { return online() && allowed_ && !pending_ && !uncertain_ && (phase_ == Phase::Idle || phase_ == Phase::Ended); }
@@ -138,7 +173,7 @@ void VideoLinkSession::leave()
     if (stop) emit leaveRequested();
     command(VideoLinkOp::Leave);
 }
-void VideoLinkSession::command(VideoLinkOp op)
+void VideoLinkSession::command(VideoLinkOp op, const QString &finishedDetail)
 {
     ++revision_;
     const bool terminating = op == VideoLinkOp::Reject || op == VideoLinkOp::Cancel || op == VideoLinkOp::Leave;
@@ -146,13 +181,16 @@ void VideoLinkSession::command(VideoLinkOp op)
         consent_ = false; invitation_.clear(); phase_ = Phase::Ending;
         rosterTimer_.stop(); rosterReading_ = false;
     }
-    pending_ = true; message_.clear(); arm(60000);
+    pending_ = true;
+    message_ = finishedDetail;
+    if (op == VideoLinkOp::Accept) message_ = QStringLiteral("正在确认接受邀请，请稍候。");
+    arm(60000);
     emit changed();
     const auto revision = revision_, epoch = epoch_;
     const QPointer<VideoLinkSession> self(this);
     // An unconfirmed JOIN candidate is read-only; cancellation must not mutate
     // the candidate's session. Native outgoing cancellation supports an empty ID.
-    send_({op, uid_, room_, peer_, candidateOnly_ ? QString{} : session_, source_}, [self, epoch, revision, op, terminating](Result<QJsonObject> result) {
+    send_({op, uid_, room_, peer_, candidateOnly_ ? QString{} : session_, source_}, [self, epoch, revision, op, terminating, finishedDetail](Result<QJsonObject> result) {
         if (!self || self->epoch_ != epoch || self->revision_ != revision) return;
         self->pending_ = false;
         if (const auto *error = std::get_if<ApiError>(&result)) {
@@ -162,19 +200,26 @@ void VideoLinkSession::command(VideoLinkOp op)
             self->finish(error->message, error->outcomeUnknown);
             return;
         }
-        if (terminating) { self->uncertain_ = false; self->finish(QStringLiteral("本次视频连线已结束。")); return; }
+        if (terminating) {
+            self->uncertain_ = false;
+            self->finish(finishedDetail.isEmpty() ? QStringLiteral("本次视频连线已结束。") : finishedDetail);
+            return;
+        }
         if (op == VideoLinkOp::Invite) {
             self->phase_ = Phase::Outgoing;
             self->inviteAcknowledged_ = true;
-            // 8.15 secret.dll 3e57c0 -> e16d0 parses this exact native JOIN
-            // object from the successful Connect response. It still needs the
-            // same self UID/channel/token checks and strict roster admission.
+        }
+        if (op == VideoLinkOp::Invite || op == VideoLinkOp::Accept) {
+            // Both Connect and Handle bind secret.dll 3e57c0 -> e16d0.
+            // An Accept response may be the only delivery of the genuine grant.
             const auto join = std::get<QJsonObject>(result).value("interact_join_message").toObject();
             if (!join.isEmpty()) self->receive({QJsonObject{{"cmd", "UNIVERSAL_INTERACT_JOIN"}, {"data", join}}});
             if (!self || self->epoch_ != epoch || self->revision_ != revision) return;
         }
+        if (op == VideoLinkOp::Accept && self->grant_.isEmpty() && self->phase_ == Phase::WaitingJoin)
+            self->message_ = QStringLiteral("已接受邀请，正在等待平台下发本次视频准入。");
         self->tryJoin();
-        emit self->changed();
+        if (self && self->epoch_ == epoch && self->revision_ == revision) emit self->changed();
     });
 }
 void VideoLinkSession::tryJoin()
@@ -229,6 +274,7 @@ void VideoLinkSession::readRoster()
     if (pending_ || rosterReading_ || rosterTimer_.isActive() || !online() || !allowed_ || !consent_ || session_.isEmpty() ||
         (phase_ != Phase::Outgoing && phase_ != Phase::WaitingJoin && phase_ != Phase::Joining && phase_ != Phase::Connected)) return;
     rosterReading_ = true;
+    if (!media_) message_ = QStringLiteral("已收到视频准入，正在确认本次连线成员。");
     const auto revision = revision_, epoch = epoch_;
     const auto queriedSession = session_;
     const QPointer<VideoLinkSession> self(this);
@@ -298,14 +344,14 @@ void VideoLinkSession::receive(const QJsonArray &events)
     for (const auto &value : events) {
         const auto event = value.toObject();
         const auto cmd = event.value("cmd").toString().section(':', 0, 0);
-        const auto data = event.value("data").toObject();
+        const auto rawData = event.value("data").toObject();
+        const auto data = cmd == "UNIVERSAL_INTERACT_JOIN" ? joinConfig(rawData) : rawData;
         if (!nativeVideo(data)) continue;
         const auto session = data.value("biz_session_id").toString();
         if (!identifier(session)) continue;
+        if (!ownedRoom(data, room_)) continue;
         if (cmd == "UNIVERSAL_INTERACT_STREAM_CONTROL" && session == session_ && number(data.value("uid")) == uid_ &&
             rosterApproved_ && consent_) {
-            const auto explicitRoom = number(data.value("room_id"));
-            if (explicitRoom > 0 && explicitRoom != room_) continue;
             const auto control = data.value("stream_control").toObject();
             if (!control.isEmpty()) emit captureFormatChanged(control);
             continue;
@@ -324,8 +370,6 @@ void VideoLinkSession::receive(const QJsonArray &events)
             }
         }
         if (retired_.contains(session)) continue;
-        const auto explicitRoom = number(data.value("room_id"));
-        if (explicitRoom && explicitRoom != room_) continue;
         if (cmd == "UNIVERSAL_INTERACT_INVITATION") {
             if (number(data.value("uid")) != uid_) continue;
             const auto initiator = number(data.value("initiator"));
@@ -357,12 +401,20 @@ void VideoLinkSession::receive(const QJsonArray &events)
             const auto seconds = number(data.value("invitation_timeout"), 60);
             arm(int(std::clamp<qint64>(seconds, 1, 120) * 1000)); emit changed();
         } else if (cmd == "UNIVERSAL_INTERACT_JOIN") {
-            if (!allowed_ || !consent_ || number(data.value("uid")) != uid_ ||
-                (phase_ != Phase::Outgoing && phase_ != Phase::WaitingJoin) ||
+            // An invitation-scoped grant can precede the click/runtime setup.
+            // Retain it privately; tryJoin still requires explicit consent, a
+            // successful Handle response and strict same-session roster proof.
+            const bool incomingCandidate = phase_ == Phase::Incoming && session == session_;
+            if ((!incomingCandidate && (!allowed_ || !consent_)) || number(data.value("uid")) != uid_ ||
+                (phase_ != Phase::Outgoing && phase_ != Phase::WaitingJoin && !incomingCandidate) ||
                 (!session_.isEmpty() && session != session_) ||
                 !identifier(data.value("rtc_channel_id").toString()) ||
                 data.value("join_token").toString().isEmpty() || data.value("join_token").toString().size() > 65536 ||
                 !data.value("enable_video").toBool(false)) continue;
+            // Keep the candidate whose roster is being confirmed. Repeated
+            // broadcasts cannot exchange its channel/token during that read or
+            // its bounded retry window; a new session requires fresh scope.
+            if (!grant_.isEmpty() && (rosterReading_ || rosterTimer_.isActive()) && data != grant_) continue;
             grant_ = data; tryJoin(); emit changed();
         }
     }

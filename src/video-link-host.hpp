@@ -33,7 +33,9 @@ private:
     void stopMedia();
     void startMedia(const QJsonObject &grant);
     void failed(const QString &reason, bool trustedLocal = false);
-    void prepareRuntime();
+    void prepareRuntime(bool retry = false);
+    bool canChangeRuntime() const;
+    void applyPendingRuntime();
     QSize publishSize() const;
     void updateCaptureFormat();
     bool friendReadAllowed() const;
@@ -66,6 +68,9 @@ private:
     qint64 captureUid_ = 0, captureRoom_ = 0;
     QSize mediaCaptureSize_;
     QString runtimeDetails_, pendingRuntime_, pendingRuntimeDetails_;
+    QString appliedRuntime_;
+    bool runtimePreparationStarted_ = false;
+    bool incomingRuntimePrepared_ = false;
     bool manualRuntime_ = false;
     bool closing_ = false;
     bool updatingCaptureFormat_ = false;

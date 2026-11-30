@@ -631,7 +631,7 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
         updateView();
     });
     connect(cropConfirm_, &QPushButton::clicked, this, [this] {
-        if (!canvas_->hasImage())
+        if (!canvas_->hasImage() || !cropConfirm_->isEnabled())
             return;
         if (!canvas_->selection().isValid())
             canvas_->selectFull();
@@ -666,7 +666,8 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
     connect(uid_, &QLineEdit::returnPressed, invite_, &QPushButton::click);
     connect(runtime_, &QPushButton::clicked, this, [this] {
         const auto phase = session_ ? session_->phase() : VideoLinkSession::Phase::Idle;
-        if (session_ && (phase == VideoLinkSession::Phase::Idle || phase == VideoLinkSession::Phase::Ended))
+        if (session_ && (phase == VideoLinkSession::Phase::Idle || phase == VideoLinkSession::Phase::Ended ||
+                         (phase == VideoLinkSession::Phase::Incoming && session_->canReject())))
             emit runtimeSetupRequested();
     });
     connect(close_, &QPushButton::clicked, this, &QWidget::close);
@@ -894,7 +895,7 @@ void VideoLinkWindow::updateView()
     const QString invitation = incoming ? session_->invitationText() : QString();
     invitation_->setText(invitation);
     invitation_->setVisible(!invitation.isEmpty());
-    const bool locate = s && entry && !transportAvailable_;
+    const bool locate = s && (entry || (incoming && session_->canReject())) && !transportAvailable_;
     QStringList transportText;
     if (transportAvailable_) {
         if (!runtimeDetails_.isEmpty())
@@ -941,7 +942,9 @@ void VideoLinkWindow::updateView()
     refresh_->setEnabled(true);
     full_->setEnabled(image);
     clear_->setEnabled(cropOk || canvas_->selection().isValid());
-    cropConfirm_->setEnabled(image && proposed.isValid());
+    const bool confirmed = proposed.isValid() && proposed == acceptedCrop_;
+    cropConfirm_->setText(confirmed ? QStringLiteral("已确定") : QStringLiteral("确定"));
+    cropConfirm_->setEnabled(image && proposed.isValid() && !confirmed);
     cropCancel_->setEnabled(canvas_->selection().isValid() && canvas_->selection() != acceptedCrop_);
     // Phase decides what is shown; the session's can*() flags decide what is enabled.
     uidLabel_->setVisible(entry);
