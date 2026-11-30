@@ -16,12 +16,20 @@ namespace livehime {
 // No scene, source, encoder, or output configuration is changed.
 class VideoLinkMedia final {
 public:
+    struct CapturedFrame {
+        QImage image;
+        quint64 revision = 0;
+    };
     VideoLinkMedia();
     ~VideoLinkMedia();
     VideoLinkMedia(const VideoLinkMedia &) = delete;
     VideoLinkMedia &operator=(const VideoLinkMedia &) = delete;
 
     bool start(QRectF normalizedCrop, std::function<void(QImage)> sendCropped);
+    bool startRevisioned(QRectF normalizedCrop, std::function<void(CapturedFrame)> sendCropped);
+    // A queued frame may be sent only while this revision still matches. Crop,
+    // format, start and stop changes invalidate frames already in delivery.
+    quint64 captureRevision() const;
     // Match the isolated RTC encoder, including portrait formats. At most
     // 2073600 pixels, each side64..1920, width multiple4 and height multiple2.
     // Never upscales a smaller ROI. Preview size remains independently bounded.

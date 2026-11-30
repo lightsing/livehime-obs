@@ -27,6 +27,8 @@ public:
     // Structural validation only. Authorization comes from the owned JOIN flow.
     static bool validJoinFields(const QJsonObject &fields);
     bool start(const QJsonObject &authorizedJoinFields, QSize publishSize = QSize(1280, 720));
+    // Ordered with subsequent frames; does not reconnect an active session.
+    void setPublishSize(QSize publishSize);
     void sendVideoFrame(const QImage &croppedFrame);
     void stop();
     bool active() const;

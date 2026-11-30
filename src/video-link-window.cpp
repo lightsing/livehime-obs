@@ -2,6 +2,7 @@
 
 #include "video-link-session.hpp"
 #include "video-link-friends.hpp"
+#include "video-link-capture-format.hpp"
 
 #include <QFocusEvent>
 #include <QHBoxLayout>
@@ -26,7 +27,6 @@
 
 namespace livehime {
 namespace {
-constexpr double HandleReach = 8.0;
 constexpr double DragThreshold = 3.0;
 
 QLabel *label(QWidget *parent)
@@ -53,8 +53,7 @@ public:
         setFocusPolicy(Qt::StrongFocus);
         setMouseTracking(true);
         setAccessibleName(QStringLiteral("画面截取位置"));
-        setToolTip(QStringLiteral("拖动调整画面截取位置；拖动边角等比缩放；方向键移动1像素，Shift移动10像素；Ctrl+"
-                                  "方向键等比缩放；Esc取消拖动"));
+        setToolTip(QStringLiteral("拖动调整画面截取位置；方向键移动1像素，Shift移动10像素；Esc取消拖动"));
     }
     std::function<void()> edited;
     bool hasImage() const
@@ -65,43 +64,81 @@ public:
     {
         return committed_;
     }
+    QRectF proposal() const
+    {
+        return committed_.isValid() ? committed_ : nativeSelection(position_, positioned_);
+    }
     QSize sourceSize() const
     {
         return pixels_;
     }
-    // Native 8.15 reads OBS base pixels at RVA 0x3e33f0. Invalid RTC resolution
-    // falls back to 1280x720 at 0x3d334e or 720x1280 at 0x3d313c, then centers
-    // the fixed pixel-aspect crop independently of the audience template.
     QSize ratio() const
     {
-        return explicitRatio_.isValid() ? explicitRatio_
-                                        : (pixels_.width() > pixels_.height() ? QSize(16, 9) : QSize(9, 16));
+        return explicitRatio_.isValid() ? explicitRatio_ : VideoLinkCaptureFormat::initialSize(pixels_);
     }
+    // Largest correctly proportioned subset of an already authorized area.
     QRectF fit(const QRectF &bounds) const
     {
         if (!bounds.isValid() || !pixels_.isValid())
             return {};
         const QSize r = ratio();
-        const double pixelWidth = bounds.width() * pixels_.width();
-        const double pixelHeight = bounds.height() * pixels_.height();
-        const double scale = std::min(pixelWidth / r.width(), pixelHeight / r.height());
-        const QSizeF size(std::min(bounds.width(), scale * r.width() / pixels_.width()),
-                          std::min(bounds.height(), scale * r.height() / pixels_.height()));
-        return QRectF(QPointF(std::max(bounds.left(), bounds.center().x() - size.width() / 2),
-                              std::max(bounds.top(), bounds.center().y() - size.height() / 2)),
-                      size);
+        const double scale = std::min(bounds.width() * pixels_.width() / r.width(),
+                                      bounds.height() * pixels_.height() / r.height());
+        const QSizeF size(scale * r.width() / pixels_.width(), scale * r.height() / pixels_.height());
+        if (size.width() * pixels_.width() < 1 || size.height() * pixels_.height() < 1)
+            return {};
+        return QRectF(bounds.center() - QPointF(size.width() / 2, size.height() / 2), size);
+    }
+    QRectF nativeSelection(QPointF position = {}, bool positioned = false) const
+    {
+        if (!pixels_.isValid())
+            return {};
+        const QSize r = ratio();
+        // Native fixed frame fills the limiting Program axis. Integer division
+        // and integer centering match interaction_center_crop_window.cc.
+        int width = pixels_.width(), height = pixels_.height();
+        if (qint64(height) * r.width() <= qint64(width) * r.height())
+            width = int(qint64(height) * r.width() / r.height());
+        else
+            height = int(qint64(width) * r.height() / r.width());
+        if (width <= 0 || height <= 0)
+            return {};
+        const double x = positioned ? std::clamp(position.x() * pixels_.width(), 0.0, double(pixels_.width() - width))
+                                    : (pixels_.width() - width) / 2;
+        const double y = positioned ? std::clamp(position.y() * pixels_.height(), 0.0, double(pixels_.height() - height))
+                                    : (pixels_.height() - height) / 2;
+        return fromPx(QRectF(x, y, width, height));
+    }
+    QRectF approvedCandidate() const
+    {
+        return nativeSelection(confirmedPosition_, confirmedPositioned_);
     }
     bool setRatio(QSize ratio)
     {
+        if (ratio.width() <= 0 || ratio.height() <= 0)
+            return false; // Absent RTC updates preserve the current frame and draft.
         const QSize previous = this->ratio();
         explicitRatio_ = ratio;
         const QSize next = this->ratio();
-        if (qint64(previous.width()) * next.height() == qint64(previous.height()) * next.width()) return false;
+        if (qint64(previous.width()) * next.height() == qint64(previous.height()) * next.width())
+            return false;
         cancelDrag();
-        if (committed_.isValid())
-            committed_ = fit(committed_); // only shrink within prior consent
+        committed_ = nativeSelection(position_, positioned_);
         update();
         return true;
+    }
+    void approvePosition()
+    {
+        confirmedPosition_ = position_;
+        confirmedPositioned_ = positioned_;
+    }
+    void cancelEdits()
+    {
+        cancelDrag();
+        position_ = confirmedPosition_;
+        positioned_ = confirmedPositioned_;
+        committed_ = nativeSelection(position_, positioned_);
+        update();
     }
     bool setImage(const QImage &image)
     {
@@ -118,6 +155,8 @@ public:
                 cancelDrag();
             }
             pixels_ = next;
+            if (committed_.isValid())
+                committed_ = nativeSelection(position_, positioned_);
             error_.clear();
         } else
             cancelDrag();
@@ -139,6 +178,8 @@ public:
         image_ = {};
         pixels_ = {};
         explicitRatio_ = {};
+        position_ = confirmedPosition_ = {};
+        positioned_ = confirmedPositioned_ = false;
         error_.clear();
         update();
     }
@@ -146,16 +187,25 @@ public:
     {
         cancelDrag();
         committed_ = selection;
+        if (!selection.isValid()) {
+            position_ = confirmedPosition_ = {};
+            positioned_ = confirmedPositioned_ = false;
+        }
         update();
     }
     void selectFull()
     {
-        commit(fit(QRectF(0, 0, 1, 1)));
+        positioned_ = false;
+        position_ = {};
+        commit(nativeSelection());
+        positioned_ = false;
     }
     void clear()
     {
         cancelDrag();
         committed_ = {};
+        position_ = confirmedPosition_ = {};
+        positioned_ = confirmedPositioned_ = false;
         update();
         if (edited)
             edited();
@@ -183,7 +233,9 @@ protected:
         const QRectF frame = frameRect();
         p.drawImage(frame, image_);
         const QRectF shown =
-            mode_ != None && draft_.isValid() ? draft_ : (committed_.isValid() ? committed_ : fit(QRectF(0, 0, 1, 1)));
+            mode_ != None && draft_.isValid() ? draft_ : (proposal());
+        if (!shown.isValid())
+            return;
         const QRectF selected = toWidget(shown);
         QPainterPath shade;
         shade.setFillRule(Qt::OddEvenFill);
@@ -193,11 +245,6 @@ protected:
         p.setPen(QPen(QColor("#00aeec"), 2));
         p.setBrush(Qt::NoBrush);
         p.drawRect(selected);
-        p.setPen(Qt::NoPen);
-        p.setBrush(QColor("#00aeec"));
-        for (const auto &point :
-             {selected.topLeft(), selected.topRight(), selected.bottomLeft(), selected.bottomRight()})
-            p.drawRect(QRectF(point - QPointF(4, 4), QSizeF(8, 8)));
         if (hasFocus()) {
             p.setBrush(Qt::NoBrush);
             p.setPen(QPen(QColor("#00aeec"), 1));
@@ -212,28 +259,15 @@ protected:
         }
         setFocus(Qt::MouseFocusReason);
         cancelDrag();
-        edges_ = 0;
         press_ = normalized(e->position());
         pressWidget_ = e->position();
-        const QRectF shown = committed_.isValid() ? committed_ : fit(QRectF(0, 0, 1, 1));
+        const QRectF shown = proposal();
         origin_ = toPx(shown);
-        const QRectF selected = toWidget(shown);
-        if (selected.adjusted(-HandleReach, -HandleReach, HandleReach, HandleReach).contains(e->position())) {
-            if (std::abs(e->position().x() - selected.left()) <= HandleReach)
-                edges_ |= Left;
-            else if (std::abs(e->position().x() - selected.right()) <= HandleReach)
-                edges_ |= Right;
-            if (std::abs(e->position().y() - selected.top()) <= HandleReach)
-                edges_ |= Top;
-            else if (std::abs(e->position().y() - selected.bottom()) <= HandleReach)
-                edges_ |= Bottom;
-            mode_ = edges_ ? Resize : Move;
-        } else if (frameRect().contains(e->position()))
-            mode_ = Create;
-        else {
+        if (!toWidget(shown).contains(e->position())) {
             e->ignore();
             return;
         }
+        mode_ = Move;
         e->accept();
     }
     void mouseMoveEvent(QMouseEvent *e) override
@@ -250,16 +284,9 @@ protected:
         moved_ = true;
         const QPointF now = normalized(e->position());
         const double w = pixels_.width(), h = pixels_.height();
-        QRectF next;
-        if (mode_ == Create) {
-            const QRectF bounds(press_, now);
-            next = toPx(fit(bounds.normalized()));
-        } else if (mode_ == Move) {
-            next = origin_;
-            next.moveTo(std::clamp(origin_.x() + (now.x() - press_.x()) * w, 0.0, w - origin_.width()),
-                        std::clamp(origin_.y() + (now.y() - press_.y()) * h, 0.0, h - origin_.height()));
-        } else
-            next = resized(origin_, QPointF(now.x() * w, now.y() * h), edges_);
+        QRectF next = origin_;
+        next.moveTo(std::clamp(origin_.x() + (now.x() - press_.x()) * w, 0.0, w - origin_.width()),
+                    std::clamp(origin_.y() + (now.y() - press_.y()) * h, 0.0, h - origin_.height()));
         if (next.width() > 0 && next.height() > 0)
             draft_ = fromPx(next);
         update();
@@ -295,8 +322,7 @@ protected:
             e->accept();
             return;
         }
-        const bool resize = e->modifiers().testFlag(Qt::ControlModifier);
-        if (e->key() == Qt::Key_A && resize) {
+        if (e->key() == Qt::Key_A && e->modifiers().testFlag(Qt::ControlModifier)) {
             selectFull();
             e->accept();
             return;
@@ -316,12 +342,13 @@ protected:
             return;
         }
         cancelDrag();
-        QRectF next = toPx(committed_.isValid() ? committed_ : fit(QRectF(0, 0, 1, 1)));
-        if (resize)
-            next = resized(next, next.bottomRight() + QPointF(dx, dy), dx ? Right : Bottom);
-        else
-            next.moveTo(std::clamp(next.x() + dx, 0.0, double(pixels_.width()) - next.width()),
-                        std::clamp(next.y() + dy, 0.0, double(pixels_.height()) - next.height()));
+        QRectF next = toPx(proposal());
+        if (!next.isValid()) {
+            e->accept();
+            return;
+        }
+        next.moveTo(std::clamp(next.x() + dx, 0.0, double(pixels_.width()) - next.width()),
+                    std::clamp(next.y() + dy, 0.0, double(pixels_.height()) - next.height()));
         commit(fromPx(next));
         e->accept();
     }
@@ -332,27 +359,7 @@ protected:
     }
 
 private:
-    enum Mode { None, Create, Move, Resize };
-    enum Edge { Left = 1, Right = 2, Top = 4, Bottom = 8 };
-    QRectF resized(const QRectF &original, QPointF cursor, int edges) const
-    {
-        const double ratioValue = double(ratio().width()) / ratio().height();
-        const bool horizontal = edges & (Left | Right), vertical = edges & (Top | Bottom);
-        const double ax = edges & Left ? original.right() : (edges & Right ? original.left() : original.center().x());
-        const double ay = edges & Top ? original.bottom() : (edges & Bottom ? original.top() : original.center().y());
-        const double maxW =
-            horizontal ? (edges & Left ? ax : pixels_.width() - ax) : 2 * std::min(ax, pixels_.width() - ax);
-        const double maxH =
-            vertical ? (edges & Top ? ay : pixels_.height() - ay) : 2 * std::min(ay, pixels_.height() - ay);
-        double width = horizontal ? std::max(1.0, (edges & Left ? ax - cursor.x() : cursor.x() - ax))
-                                  : std::max(1.0, (edges & Top ? ay - cursor.y() : cursor.y() - ay)) * ratioValue;
-        if (horizontal && vertical)
-            width = std::min(width, std::max(1.0, (edges & Top ? ay - cursor.y() : cursor.y() - ay)) * ratioValue);
-        width = std::max(0.0, std::min({width, maxW, maxH * ratioValue}));
-        const double height = width / ratioValue;
-        return QRectF(horizontal ? (edges & Left ? ax - width : ax) : ax - width / 2,
-                      vertical ? (edges & Top ? ay - height : ay) : ay - height / 2, width, height);
-    }
+    enum Mode { None, Move };
     QRectF toPx(const QRectF &n) const
     {
         return QRectF(n.x() * pixels_.width(), n.y() * pixels_.height(), n.width() * pixels_.width(),
@@ -386,30 +393,18 @@ private:
     }
     void updateCursor(QPointF p)
     {
-        auto shape = frameRect().contains(p) ? Qt::SizeAllCursor : Qt::ArrowCursor;
-        const auto selected = toWidget(committed_.isValid() ? committed_ : fit(QRectF(0, 0, 1, 1)));
-        if (selected.adjusted(-HandleReach, -HandleReach, HandleReach, HandleReach).contains(p)) {
-            const bool x =
-                std::abs(p.x() - selected.left()) <= HandleReach || std::abs(p.x() - selected.right()) <= HandleReach;
-            const bool y =
-                std::abs(p.y() - selected.top()) <= HandleReach || std::abs(p.y() - selected.bottom()) <= HandleReach;
-            if (x && y)
-                shape = (std::abs(p.x() - selected.left()) <= HandleReach) ==
-                                (std::abs(p.y() - selected.top()) <= HandleReach)
-                            ? Qt::SizeFDiagCursor
-                            : Qt::SizeBDiagCursor;
-            else if (x)
-                shape = Qt::SizeHorCursor;
-            else if (y)
-                shape = Qt::SizeVerCursor;
-        }
-        setCursor(shape);
+        const auto selected = toWidget(proposal());
+        setCursor(selected.contains(p) ? Qt::SizeAllCursor : Qt::ArrowCursor);
     }
     void commit(QRectF crop)
     {
         if (crop == committed_)
             return;
         committed_ = crop;
+        if (crop.isValid()) {
+            position_ = crop.topLeft();
+            positioned_ = true;
+        }
         update();
         if (edited)
             edited();
@@ -420,7 +415,8 @@ private:
     QRectF committed_, draft_, origin_;
     QPointF press_, pressWidget_;
     Mode mode_ = None;
-    int edges_ = 0;
+    QPointF position_, confirmedPosition_;
+    bool positioned_ = false, confirmedPositioned_ = false;
     bool moved_ = false;
 };
 
@@ -608,7 +604,7 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
     });
     connect(clear_, &QPushButton::clicked, this, [this] { clearSelection(); });
     connect(cropCancel_, &QPushButton::clicked, this, [this] {
-        canvas_->setSelection(acceptedCrop_);
+        canvas_->cancelEdits();
         updateView();
     });
     connect(cropConfirm_, &QPushButton::clicked, this, [this] {
@@ -616,7 +612,8 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
             return;
         if (!canvas_->selection().isValid())
             canvas_->selectFull();
-        acceptedCrop_ = canvas_->selection();
+        acceptedCrop_ = authorizedCrop_ = canvas_->selection();
+        canvas_->approvePosition();
         if (acceptedCrop_ != lastCrop_) {
             lastCrop_ = acceptedCrop_;
             emit cropChanged(acceptedCrop_);
@@ -718,12 +715,15 @@ void VideoLinkWindow::updateFriendsView()
 
 void VideoLinkWindow::setCaptureAspectRatio(QSize pixelRatio)
 {
-    if (!pixelRatio.isEmpty() && (!pixelRatio.isValid() || pixelRatio.width() > 32768 || pixelRatio.height() > 32768))
-        return;
     if (!canvas_->setRatio(pixelRatio)) { updateView(); return; }
-    if (acceptedCrop_.isValid()) {
-        acceptedCrop_ = canvas_->fit(acceptedCrop_);
-        canvas_->setSelection(acceptedCrop_);
+    if (authorizedCrop_.isValid()) {
+        const auto candidate = canvas_->approvedCandidate();
+        const auto consent = authorizedCrop_.adjusted(-1e-9, -1e-9, 1e-9, 1e-9);
+        // Keep the last explicit consent independent of temporary renegotiation
+        // subsets, so A -> B -> A cannot cumulatively shrink the shared area.
+        const auto overlap = authorizedCrop_.intersected(candidate);
+        acceptedCrop_ = consent.contains(candidate) ? candidate
+                         : canvas_->fit(overlap.isValid() ? overlap : authorizedCrop_);
         if (acceptedCrop_ != lastCrop_) {
             lastCrop_ = acceptedCrop_;
             emit cropChanged(acceptedCrop_);
@@ -805,7 +805,7 @@ void VideoLinkWindow::onCropEdited()
 
 void VideoLinkWindow::clearSelection()
 {
-    acceptedCrop_ = {};
+    acceptedCrop_ = authorizedCrop_ = {};
     canvas_->setSelection({});
     if (lastCrop_.isValid()) {
         lastCrop_ = {};
@@ -859,7 +859,7 @@ void VideoLinkWindow::updateView()
     const bool image = canvas_->hasImage();
     const QRectF crop = selectedCrop();
     const bool cropOk = !crop.isNull();
-    const auto proposed = canvas_->selection().isValid() ? canvas_->selection() : canvas_->fit(QRectF(0, 0, 1, 1));
+    const auto proposed = canvas_->proposal();
     const auto pixels = canvas_->sourceSize();
     const QSize ratio = canvas_->ratio();
     const int divisor = std::gcd(ratio.width(), ratio.height());
@@ -872,7 +872,9 @@ void VideoLinkWindow::updateView()
                 .arg(qRound(proposed.y() * pixels.height()))
                 .arg(qRound(proposed.width() * pixels.width()))
                 .arg(qRound(proposed.height() * pixels.height()))
-                .arg(proposed == acceptedCrop_ ? QStringLiteral("  已确认") : QStringLiteral("  待确认"));
+                .arg(proposed == acceptedCrop_ ? QStringLiteral("  已确认")
+                     : (authorizedCrop_.isValid() ? QStringLiteral("  待确认（当前分享保留已确认范围）")
+                                                  : QStringLiteral("  待确认")));
         selection_->setText(text);
         canvas_->setAccessibleDescription(text);
     } else {

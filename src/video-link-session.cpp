@@ -69,8 +69,8 @@ void VideoLinkSession::setContext(quint64 accountEpoch, qint64 uid, qint64 room,
     inviteAcknowledged_ = candidateOnly_ = false;
     uncertainUntil_ = 0;
     session_.clear(); channel_.clear(); grant_ = {}; retired_.clear(); message_.clear(); invitation_.clear();
-    emit captureFormatChanged({});
     if (stop) emit leaveRequested();
+    emit captureFormatChanged({});
     emit changed();
 }
 void VideoLinkSession::finish(const QString &detail, bool uncertain)
@@ -104,7 +104,6 @@ void VideoLinkSession::finish(const QString &detail, bool uncertain)
     }
     grant_ = {}; channel_.clear(); phase_ = Phase::Ended; message_ = detail; invitation_.clear();
     if (stop) emit leaveRequested();
-    emit captureFormatChanged({});
     emit changed();
 }
 void VideoLinkSession::invite(qint64 peer)
@@ -112,7 +111,6 @@ void VideoLinkSession::invite(qint64 peer)
     if (!canInvite() || peer <= 0 || peer == uid_) return;
     ++revision_;
     peer_ = peer; session_.clear(); channel_.clear(); grant_ = {}; invitation_.clear(); source_ = 0;
-    emit captureFormatChanged({});
     rosterApproved_ = rosterReading_ = false;
     inviteAcknowledged_ = candidateOnly_ = false;
     consent_ = true; phase_ = Phase::Outgoing;
@@ -195,8 +193,11 @@ void VideoLinkSession::tryJoin()
     channel_ = grant_.value("rtc_channel_id").toString();
     phase_ = Phase::Joining; media_ = true; invitation_.clear(); arm(20000);
     const auto payload = grant_; grant_ = {};
+    const auto revision = revision_, epoch = epoch_;
+    const QPointer<VideoLinkSession> self(this);
     emit joinGranted(payload);
-    if (media_) rosterTimer_.start(RosterRefreshMs);
+    if (self && self->revision_ == revision && self->epoch_ == epoch && self->media_)
+        self->rosterTimer_.start(RosterRefreshMs);
 }
 bool VideoLinkSession::validRoster(const QJsonObject &data) const
 {
@@ -270,9 +271,19 @@ void VideoLinkSession::readRoster()
         self->message_.clear();
         const auto joinControl = self->grant_.value("stream_control").toObject();
         const auto snapshotControl = data->value("stream_control").toObject();
-        if (!joinControl.isEmpty()) emit self->captureFormatChanged(joinControl);
-        if (!snapshotControl.isEmpty()) emit self->captureFormatChanged(snapshotControl);
+        auto current = [&] {
+            return self && self->epoch_ == epoch && self->revision_ == revision && self->session_ == queriedSession;
+        };
+        if (!joinControl.isEmpty()) {
+            emit self->captureFormatChanged(joinControl);
+            if (!current()) return;
+        }
+        if (!snapshotControl.isEmpty()) {
+            emit self->captureFormatChanged(snapshotControl);
+            if (!current()) return;
+        }
         self->tryJoin();
+        if (!current()) return;
         if (self->media_) self->rosterTimer_.start(RosterRefreshMs);
         emit self->changed();
     });
@@ -330,7 +341,6 @@ void VideoLinkSession::receive(const QJsonArray &events)
                     if (grant_.value("biz_session_id").toString() != session) grant_ = {};
                 }
                 candidateOnly_ = false;
-                if (session_ != session) emit captureFormatChanged({});
                 session_ = session; tryJoin(); emit changed(); continue;
             }
             if (phase_ == Phase::WaitingJoin && peer == peer_ && session_ != session && !media_ && !rosterApproved_)
@@ -339,7 +349,6 @@ void VideoLinkSession::receive(const QJsonArray &events)
             if (phase_ != Phase::Idle && phase_ != Phase::Ended) continue;
             if (uncertain_) continue;
             ++revision_; phase_ = Phase::Incoming; peer_ = peer; session_ = session;
-            emit captureFormatChanged({});
             rosterApproved_ = rosterReading_ = false;
             inviteAcknowledged_ = candidateOnly_ = false;
             consent_ = pending_ = false; grant_ = {}; source_ = int(number(data.value("source")));

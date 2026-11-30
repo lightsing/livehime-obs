@@ -14,11 +14,12 @@
 #include <QImage>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QScopedValueRollback>
 
 namespace livehime {
 struct VideoLinkHost::Frames {
     QMutex mutex;
-    QImage latest;
+    VideoLinkMedia::CapturedFrame latest;
     bool active = true, queued = false;
 };
 namespace {
@@ -71,9 +72,6 @@ VideoLinkHost::VideoLinkHost(LiveController *controller, RoomRealtime *realtime,
     });
     connect(session_, &VideoLinkSession::changed, this, [this] {
         updateFriendContext();
-        if (captureContext_ != session_->contextVersion()) {
-            captureContext_ = session_->contextVersion(); streamControl_ = {}; updateCaptureFormat();
-        }
         if (!session_->busy() && !pendingRuntime_.isEmpty() && !manualRuntime_) {
             const auto root = pendingRuntime_; pendingRuntime_.clear(); runtimeDetails_ = pendingRuntimeDetails_;
             pendingRuntimeDetails_.clear(); VideoLinkRtc::setRuntimeDirectory(root);
@@ -102,6 +100,16 @@ VideoLinkHost::~VideoLinkHost()
 }
 void VideoLinkHost::sync()
 {
+    // Gate/consent revocation also changes the signaling context. Only a real
+    // account or room identity change discards the native scene dimensions.
+    const auto accountEpoch = controller_ ? controller_->accountEpoch() : 0;
+    const auto uid = controller_ ? controller_->user().uid : 0;
+    const auto roomIdentity = controller_ ? controller_->room().roomId : 0;
+    const bool captureIdentityChanged = captureAccountEpoch_ != accountEpoch || captureUid_ != uid || captureRoom_ != roomIdentity;
+    if (captureIdentityChanged) {
+        captureAccountEpoch_ = accountEpoch; captureUid_ = uid; captureRoom_ = roomIdentity;
+        streamControl_ = {}; captureFormat_ = VideoLinkCaptureFormat{};
+    }
     const bool valid = controller_ && realtime_ && realtime_->classicPkUnlocked() && controller_->authenticated() &&
                        controller_->roomMatchesAccount();
     const auto room = valid && controller_->hasRemoteSession() ? controller_->room().roomId : 0;
@@ -110,13 +118,12 @@ void VideoLinkHost::sync()
     const bool provider = unlocked && VideoLinkRtc::available(&reason);
     if (window_) {
         if (!provider && acquisition_ && !acquisition_->status().isEmpty()) reason = acquisition_->status();
-        if (provider && rtc_ && captureFormat_.pendingChange())
-            reason = QStringLiteral("平台视频规格已更新；本次继续使用已确认的输出尺寸，重新连线后应用新规格。");
         window_->setTransportStatus(provider, reason);
         window_->setRuntimeDetails(runtimeDetails_);
     }
     session_->setContext(controller_ ? controller_->accountEpoch() : 0, valid ? controller_->user().uid : 0, room,
         room && provider && controller_->state() != LiveController::State::Stopping);
+    if (captureIdentityChanged) updateCaptureFormat();
     updateFriendContext();
 }
 bool VideoLinkHost::friendReadAllowed() const
@@ -204,19 +211,25 @@ void VideoLinkHost::prepareRuntime()
 }
 QSize VideoLinkHost::publishSize() const
 {
-    return captureFormat_.requested();
+    return captureFormat_.transportSize();
 }
 void VideoLinkHost::updateCaptureFormat()
 {
+    if (updatingCaptureFormat_) return;
+    QScopedValueRollback updating(updatingCaptureFormat_, true);
     captureFormat_.request(window_ ? window_->programSize() : QSize{}, streamControl_);
     const auto size = publishSize();
-    if (window_) window_->setCaptureAspectRatio(captureFormat_.effective());
-    if (rtc_) {
-        if (window_ && captureFormat_.pendingChange())
-            window_->setTransportStatus(true, QStringLiteral("平台视频规格已更新；本次继续使用已确认的输出尺寸，重新连线后应用新规格。"));
-        return;
+    // The helper queues its new dimensions before frames in the new format.
+    if (rtc_) rtc_->setPublishSize(size);
+    if (window_) window_->setCaptureAspectRatio(captureFormat_.requested());
+    // Updating the crop ratio can synchronously revoke consent and stop media.
+    if (media_ && mediaCaptureSize_ != size) {
+        if (!media_->setCaptureFormat(size, 30)) {
+            if (rtc_) failed(media_->lastError(), true);
+            return;
+        }
+        mediaCaptureSize_ = size;
     }
-    if (media_) media_->setCaptureFormat(size, 30);
 }
 void VideoLinkHost::show()
 {
@@ -232,8 +245,7 @@ void VideoLinkHost::stopMedia()
     ++run_;
     if (frames_) { QMutexLocker lock(&frames_->mutex); frames_->active = false; frames_->latest = {}; }
     if (media_) media_->stop();
-    media_.reset(); frames_.reset();
-    captureFormat_.release();
+    media_.reset(); frames_.reset(); mediaCaptureSize_ = {};
     if (rtc_) {
         auto *rtc = rtc_.data(); rtc_.clear();
         rtc->disconnect(this); rtc->stop(); rtc->deleteLater();
@@ -257,7 +269,7 @@ void VideoLinkHost::startMedia(const QJsonObject &grant)
     }
     stopMedia();
     updateCaptureFormat();
-    const auto format = captureFormat_.freeze();
+    const auto format = publishSize();
     const auto run = run_, epoch = session_->contextVersion();
     const auto ownUid = controller_->user().uid, peerUid = session_->peerUid();
     auto current = [this, run, epoch, ownUid] {
@@ -273,8 +285,12 @@ void VideoLinkHost::startMedia(const QJsonObject &grant)
         if (!media_) media_ = std::make_unique<VideoLinkMedia>();
         const auto crop = window_ ? window_->selectedCrop() : QRectF{};
         if (!validCrop(crop)) { failed({}); return; }
-        if (!media_->setCaptureFormat(captureFormat_.effective(), 30)) { failed(media_->lastError(), true); return; }
-        if (!media_->start(crop, [this, run, frames](QImage frame) {
+        const auto size = publishSize();
+        if (mediaCaptureSize_ != size) {
+            if (!media_->setCaptureFormat(size, 30)) { failed(media_->lastError(), true); return; }
+            mediaCaptureSize_ = size;
+        }
+        if (!media_->startRevisioned(crop, [this, run, frames](VideoLinkMedia::CapturedFrame frame) {
             {
                 QMutexLocker lock(&frames->mutex);
                 if (!frames->active) return;
@@ -283,11 +299,12 @@ void VideoLinkHost::startMedia(const QJsonObject &grant)
                 frames->queued = true;
             }
             QMetaObject::invokeMethod(this, [this, run, frames] {
-                QImage latest;
+                VideoLinkMedia::CapturedFrame latest;
                 { QMutexLocker lock(&frames->mutex); frames->queued = false;
                   if (!frames->active || run != run_) return;
                   latest = std::move(frames->latest); }
-                if (rtc_ && !latest.isNull()) rtc_->sendVideoFrame(latest);
+                if (rtc_ && media_ && !latest.image.isNull() && latest.revision == media_->captureRevision())
+                    rtc_->sendVideoFrame(latest.image);
             }, Qt::QueuedConnection);
         })) { failed(media_->lastError(), true); return; }
         health_.start();

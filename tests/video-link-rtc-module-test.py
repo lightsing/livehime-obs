@@ -55,7 +55,7 @@ assert code == 0
 assert any(event.get("event") == "self-test" and event.get("backend") == "native-colive-8.15" for event in events)
 
 process = subprocess.Popen([str(host), "--runtime-root", str(runtime), "--obs-root", str(obs), "--probe-native-ipc",
-                            "--publish-width", "720", "--publish-height", "1280"],
+                            "--publish-width", "1000", "--publish-height", "800"],
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
 received = queue.Queue()
 
@@ -98,30 +98,66 @@ def command(op, **fields):
 
 
 try:
-    until(lambda item: item[0] == 1 and item[1].get("event") == "offline-ready")
-    row = bytes((0, 255, 0, 255)) * 180 + bytes((0, 255, 255, 255)) * 180
-    write(2, struct.pack(">II", 360, 640) + row * 640)
-    for attempt in range(15):
-        command("probe-frame")
-        kind, frame = until(lambda item: item[0] == 2 or (item[0] == 1 and item[1].get("event") == "probe-frame-pending"))
-        if kind == 1:
-            time.sleep(.05)
-            continue
-        uid_size = struct.unpack(">I", frame[:4])[0]
-        assert frame[4:4 + uid_size] == b"2"
-        width, height = struct.unpack(">II", frame[4 + uid_size:12 + uid_size])
-        if (width, height) != (720, 1280):
-            time.sleep(.05)
-            continue
-        pixels = frame[12 + uid_size:]
-        pixel = lambda x, y: pixels[(y * width + x) * 4:(y * width + x) * 4 + 4]
-        left, right = pixel(0, 0), pixel(719, 1279)
-        if left[1] > 240 and left[2] < 16 and right[1] > 240 and right[2] > 240:
-            assert left[0] < 16 and right[0] < 16
-            break
-        time.sleep(.05)
-    else:
-        raise AssertionError("external portrait ROI never reached actual I420/native OBS source frame path")
+    offline_ready = until(lambda item: item[0] == 1 and item[1].get("event") == "offline-ready")
+    assert offline_ready[1]["sdk_initialized"] and offline_ready[1]["join_attempted"] is False
+    def check_crop(output_size, crop_size, left_color, right_color, letterbox=False):
+        width, height = output_size
+        source_width, source_height = crop_size
+        row = bytes((*left_color, 255)) * (source_width // 2) + bytes((*right_color, 255)) * (source_width // 2)
+        write(2, struct.pack(">II", source_width, source_height) + row * source_height)
+        # This event is emitted only after the real SDK's synchronous I420 input
+        # call, and carries the exact frame dimensions used by that call.
+        ingress = until(lambda item: item[0] == 1 and item[1].get("event") == "native-input")
+        assert (ingress[1]["width"], ingress[1]["height"]) == output_size, ingress
+        for attempt in range(20):
+            command("probe-frame")
+            kind, frame = until(lambda item: item[0] == 2 or (item[0] == 1 and item[1].get("event") == "probe-frame-pending"))
+            if kind == 1:
+                time.sleep(.03)
+                continue
+            uid_size = struct.unpack(">I", frame[:4])[0]
+            assert frame[4:4 + uid_size] == b"2"
+            actual_size = struct.unpack(">II", frame[4 + uid_size:12 + uid_size])
+            if actual_size != output_size:
+                time.sleep(.03)
+                continue
+            pixels = frame[12 + uid_size:]
+            assert len(pixels) == width * height * 4
+            pixel = lambda x, y: tuple(pixels[(y * width + x) * 4:(y * width + x) * 4 + 3])
+            close = lambda actual, expected: all(abs(a - b) <= 16 for a, b in zip(actual, expected))
+            if not (close(pixel(width // 2 - width // 8, height // 2), left_color) and
+                    close(pixel(width // 2 + width // 8, height // 2), right_color)):
+                time.sleep(.03)
+                continue
+            # Sample the full crop at all edges and through its center. This
+            # rejects stale rectangles, mixed old/new planes and aspect stretch.
+            for y in (2, height // 4, height // 2, height - 3):
+                for x in (width // 2 - width // 8, width // 2 + width // 8):
+                    assert close(pixel(x, y), left_color if x < width // 2 else right_color), (output_size, x, y, pixel(x, y))
+            if letterbox:
+                for x in (2, width - 3):
+                    assert close(pixel(x, height // 2), (0, 0, 0)), (output_size, x, pixel(x, height // 2))
+            else:
+                assert close(pixel(2, 2), left_color) and close(pixel(width - 3, height - 3), right_color), output_size
+            # Once the new frame is visible, subsequent readback cannot regress
+            # to an earlier size/content without any more submitted input.
+            command("probe-frame")
+            _, stable = until(lambda item: item[0] == 2)
+            assert stable == frame, "native source regressed after live resize"
+            return
+        raise AssertionError(("crop never reached actual I420/native OBS source frame path", output_size))
+
+    check_crop((1000, 800), (500, 400), (0, 0, 255), (255, 0, 0))
+    # In-call format changes reuse the service and media input: no Connect/Join.
+    for size, crop, left, right, letterbox in (
+        ((640, 720), (320, 360), (0, 255, 0), (0, 255, 255), False),
+        ((720, 1280), (360, 640), (255, 255, 0), (255, 0, 255), False),
+        ((640, 720), (360, 640), (0, 255, 0), (0, 255, 255), True),
+        ((1280, 720), (640, 360), (0, 0, 255), (255, 0, 0), False),
+    ):
+        command("set-publish-size", width=size[0], height=size[1])
+        command("set-publish-size", width=size[0], height=size[1])  # idempotent
+        check_crop(size, crop, left, right, letterbox)
     command("probe-peer", uid="3")
     until(lambda item: item[0] == 1 and item[1].get("event") == "error")
     until(lambda item: item[0] == 1 and item[1].get("event") == "stopped")

@@ -31,7 +31,7 @@ public:
     void setTransportStatus(bool available, const QString &reason);
     void setRuntimeDetails(const QString &text);
     // Pixel aspect of the negotiated RTC template, never normalized w/h.
-    // Empty resets to the native fallback: landscape 16:9, portrait 9:16.
+    // Absent updates preserve the current template; native initial sizes apply until supplied.
     void setCaptureAspectRatio(QSize pixelRatio);
     // A null image means no preview is available. Ignored while the window is hidden.
     void setProgramPreview(const QImage &image);
@@ -74,6 +74,7 @@ private:
     QString selectedFriendName_;
     qint64 selectedFriendUid_ = 0;
     QRectF acceptedCrop_;
+    QRectF authorizedCrop_;
     QRectF lastCrop_;
     quint64 context_ = 0;
     bool contextKnown_ = false;

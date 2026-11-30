@@ -22,6 +22,7 @@
 #include <graphics/graphics.h>
 #include <util/base.h>
 #include <util/platform.h>
+#include <media-io/video-scaler.h>
 #include <windows.h>
 #include <atomic>
 #include <condition_variable>
@@ -38,7 +39,13 @@ std::atomic_bool stopping = false;
 std::atomic_bool publishing = false;
 std::atomic_bool feedRevoked = false;
 std::atomic_bool nativeSdkInitialized = false;
+// Only the helper UI thread owns mutable media dimensions and conversion.
 QSize publishSize(1280, 720);
+QSize legacyCanvasSize;
+bool nativeBackend = false;
+struct NativePublishCapture;
+NativePublishCapture *activeNativeCapture = nullptr;
+void captureNativeFrame(const QImage &canvas);
 std::mutex membershipMutex;
 QString localUid;
 QString expectedUid;
@@ -204,15 +211,20 @@ uint32_t stageWidth = 0, stageHeight = 0;
 
 void inputFrame(const QByteArray &bytes)
 {
-    if (bytes.size() < 8 || !inputSource) return;
+    if (bytes.size() < 8 || !inputSource || stopping || feedRevoked) return;
     const quint32 width = rtcwire::read32(bytes.constData());
     const quint32 height = rtcwire::read32(bytes.constData() + 4);
     if (!rtcspec::validFrameSize(width, height) ||
         static_cast<quint64>(width) * height * 4 != static_cast<quint64>(bytes.size() - 8)) return;
     const QImage source(reinterpret_cast<const uchar *>(bytes.constData() + 8), static_cast<int>(width), static_cast<int>(height), static_cast<int>(width * 4), QImage::Format_ARGB32);
-    QImage canvas(publishSize, QImage::Format_ARGB32); canvas.fill(Qt::black);
+    // Legacy keeps its start-time encoder canvas; fit updated crop content.
+    QImage canvas(nativeBackend ? publishSize : legacyCanvasSize, QImage::Format_ARGB32); canvas.fill(Qt::black);
     const QSize fitted = source.size().scaled(canvas.size(), Qt::KeepAspectRatio);
     { QPainter painter(&canvas); painter.setRenderHint(QPainter::SmoothPixmapTransform); painter.drawImage(QRect(QPoint((canvas.width() - fitted.width()) / 2, (canvas.height() - fitted.height()) / 2), fitted), source); }
+    if (nativeBackend) {
+        captureNativeFrame(canvas);
+        return;
+    }
     obs_source_frame frame{};
     frame.data[0] = canvas.bits();
     frame.linesize[0] = static_cast<uint32_t>(canvas.bytesPerLine());
@@ -345,12 +357,12 @@ Probe startProbe()
 QJsonObject finishProbe(Probe &probe)
 {
     const QImage image = probe.source ? renderSource(probe.source) : QImage{};
-    const QSize fitted = probe.markerSize.scaled(publishSize, Qt::KeepAspectRatio);
-    const bool pixels = !image.isNull() && image.size() == publishSize &&
-        image.pixelColor(publishSize.width() / 2 - fitted.width() / 4, publishSize.height() / 2) == QColor(Qt::red) &&
-        image.pixelColor(publishSize.width() / 2 + fitted.width() / 4, publishSize.height() / 2) == QColor(Qt::blue) &&
-        (fitted.width() == publishSize.width() || image.pixelColor(0, publishSize.height() / 2) == QColor(Qt::black));
-    const bool filled = !image.isNull() && fitted == publishSize && image.pixelColor(0, 0) == QColor(Qt::red) &&
+    const QSize fitted = probe.markerSize.scaled(legacyCanvasSize, Qt::KeepAspectRatio);
+    const bool pixels = !image.isNull() && image.size() == legacyCanvasSize &&
+        image.pixelColor(legacyCanvasSize.width() / 2 - fitted.width() / 4, legacyCanvasSize.height() / 2) == QColor(Qt::red) &&
+        image.pixelColor(legacyCanvasSize.width() / 2 + fitted.width() / 4, legacyCanvasSize.height() / 2) == QColor(Qt::blue) &&
+        (fitted.width() == legacyCanvasSize.width() || image.pixelColor(0, legacyCanvasSize.height() / 2) == QColor(Qt::black));
+    const bool filled = !image.isNull() && fitted == legacyCanvasSize && image.pixelColor(0, 0) == QColor(Qt::red) &&
         image.pixelColor(image.width() - 1, image.height() - 1) == QColor(Qt::blue);
     const auto frames = probe.video ? video_output_get_total_frames(probe.video) : 0;
     const bool active = probe.output && obs_output_active(probe.output);
@@ -411,6 +423,14 @@ void readInput(QCoreApplication *app)
             }
         } else if (type == rtcwire::Json) {
             auto object = QJsonDocument::fromJson(bytes).object();
+            if (object.value("op").toString() == "set-publish-size") {
+                const QSize nextSize(object.value("width").toInt(), object.value("height").toInt());
+                if (!rtcspec::validPublishSize(nextSize)) { stopFeed(); fail(QStringLiteral("Invalid RTC video dimensions")); queueWork({{"op", "stop"}}); break; }
+                // Earlier coalesced frames are delivered before this barrier;
+                // readInput cannot accept any new frame until it completes.
+                QMetaObject::invokeMethod(app, [nextSize] { if (!feedRevoked && !stopping) publishSize = nextSize; }, Qt::BlockingQueuedConnection);
+                continue;
+            }
             if (object.value("op").toString() == "stop") stopFeed();
             queueWork(std::move(object));
         } else break;
@@ -476,24 +496,63 @@ QJsonObject probeCurrentModule()
         {"source_registered", sources}, {"output_registered", output}, {"encoder_registered", encoder},
         {"native_service_required", true}, {"native_media_verified", false}};
 }
-struct NativeRawProbe {
+// UI-thread owned conversion and SDK ingress. A frame's dimensions and planes
+// are one synchronous unit, so a resize cannot relabel old pixels.
+struct NativePublishCapture {
     void *media = nullptr;
-    obs_source_t *source = nullptr;
-    std::atomic_uint64_t frames = 0;
+    const nativecolive::NativeListener *listener = nullptr;
+    obs_source_t *probeSource = nullptr;
+    video_scaler_t *scaler = nullptr;
+    QSize size;
+    QByteArray planes;
+    uint64_t frames = 0;
+    ~NativePublishCapture() { video_scaler_destroy(scaler); }
 };
-void nativeRawProbe(void *parameter, video_data *data)
+void captureNativeFrame(const QImage &canvas)
 {
-    auto &probe = *static_cast<NativeRawProbe *>(parameter);
-    nativecolive::dispatchI420(probe.media, data, static_cast<uint32_t>(publishSize.width()), static_cast<uint32_t>(publishSize.height()));
-    // Controlled ingress at the public OBS source-frame boundary. This tests
-    // the native source's OBS frame path; it does not claim SDK remote decode.
-    obs_source_frame frame{};
-    for (size_t index = 0; index < 3; ++index) { frame.data[index] = data->data[index]; frame.linesize[index] = data->linesize[index]; }
-    frame.width = static_cast<uint32_t>(publishSize.width()); frame.height = static_cast<uint32_t>(publishSize.height());
-    frame.format = VIDEO_FORMAT_I420; frame.timestamp = data->timestamp; frame.full_range = false;
-    video_format_get_parameters(VIDEO_CS_709, VIDEO_RANGE_PARTIAL, frame.color_matrix, frame.color_range_min, frame.color_range_max);
-    obs_source_output_video(probe.source, &frame);
-    ++probe.frames;
+    auto *capture = activeNativeCapture;
+    if (!capture || !capture->media || feedRevoked || stopping ||
+        (!capture->probeSource && (!publishing || !capture->listener || capture->listener->revoked()))) return;
+    auto conversionFailed = [&] {
+        // Revoke synchronously before notifying the parent. The worker owns
+        // normal session teardown, and subsequent input frames see the gate.
+        stopFeed();
+        video_scaler_destroy(capture->scaler); capture->scaler = nullptr; capture->size = {};
+        fail(QStringLiteral("RTC \u89c6\u9891\u8f6c\u6362\u5931\u8d25\uff0c\u8fde\u7ebf\u5df2\u505c\u6b62"));
+        queueWork({{"op", "stop"}});
+    };
+    if (canvas.isNull()) { conversionFailed(); return; }
+    if (capture->size != canvas.size()) {
+        video_scaler_destroy(capture->scaler); capture->scaler = nullptr;
+        capture->size = {};
+        video_scale_info source{}; source.format = VIDEO_FORMAT_BGRA; source.colorspace = VIDEO_CS_709;
+        source.range = VIDEO_RANGE_FULL; source.width = static_cast<uint32_t>(canvas.width()); source.height = static_cast<uint32_t>(canvas.height());
+        auto destination = source; destination.format = VIDEO_FORMAT_I420; destination.range = VIDEO_RANGE_PARTIAL;
+        if (video_scaler_create(&capture->scaler, &destination, &source, VIDEO_SCALE_BICUBIC) != VIDEO_SCALER_SUCCESS) { conversionFailed(); return; }
+        capture->size = canvas.size(); capture->planes.resize(canvas.width() * canvas.height() * 3 / 2);
+    }
+    const auto width = static_cast<uint32_t>(canvas.width()), height = static_cast<uint32_t>(canvas.height());
+    video_data data{};
+    auto *pixels = reinterpret_cast<uint8_t *>(capture->planes.data());
+    data.data[0] = pixels; data.data[1] = pixels + width * height; data.data[2] = pixels + width * height * 5 / 4;
+    data.linesize[0] = width; data.linesize[1] = data.linesize[2] = width / 2; data.timestamp = os_gettime_ns();
+    const uint8_t *input[4]{canvas.constBits()};
+    const uint32_t stride[4]{static_cast<uint32_t>(canvas.bytesPerLine())};
+    if (!video_scaler_scale(capture->scaler, data.data, data.linesize, input, stride)) { conversionFailed(); return; }
+    if (feedRevoked || stopping || (capture->listener && capture->listener->revoked())) return;
+    nativecolive::dispatchI420(capture->media, &data, width, height);
+    ++capture->frames;
+    // Same production SDK ingress, followed by controlled native OBS source
+    // ingress for pixel readback. This does not claim SDK remote decode.
+    if (capture->probeSource) {
+        send({{"event", "native-input"}, {"width", static_cast<int>(width)}, {"height", static_cast<int>(height)}, {"sequence", static_cast<qint64>(capture->frames)}});
+        obs_source_frame frame{};
+        for (size_t index = 0; index < 3; ++index) { frame.data[index] = data.data[index]; frame.linesize[index] = data.linesize[index]; }
+        frame.width = width; frame.height = height; frame.format = VIDEO_FORMAT_I420;
+        frame.timestamp = data.timestamp; frame.full_range = false;
+        video_format_get_parameters(VIDEO_CS_709, VIDEO_RANGE_PARTIAL, frame.color_matrix, frame.color_range_min, frame.color_range_max);
+        obs_source_output_video(capture->probeSource, &frame);
+    }
 }
 void inspectNativeInput(QCoreApplication *app, obs_source_t *source)
 {
@@ -518,32 +577,15 @@ void inspectNativeInput(QCoreApplication *app, obs_source_t *source)
     stopping = true;
     QMetaObject::invokeMethod(app, [app] { app->quit(); }, Qt::QueuedConnection);
 }
-struct NativePublishCapture {
-    void *media = nullptr;
-    const nativecolive::NativeListener *listener = nullptr;
-    bool attached = false;
-};
-void nativeRawPublish(void *parameter, video_data *data)
-{
-    auto &capture = *static_cast<NativePublishCapture *>(parameter);
-    if (!publishing || feedRevoked || !capture.listener || capture.listener->revoked()) return;
-    nativecolive::dispatchI420(capture.media, data, static_cast<uint32_t>(publishSize.width()), static_cast<uint32_t>(publishSize.height()));
-}
 void startNativeCapture(NativePublishCapture &capture)
 {
-    obs_set_output_source(0, obs_scene_get_source(inputScene));
-    video_scale_info conversion{}; conversion.format = VIDEO_FORMAT_I420;
-    conversion.colorspace = VIDEO_CS_709; conversion.range = VIDEO_RANGE_PARTIAL;
-    conversion.width = static_cast<uint32_t>(publishSize.width()); conversion.height = static_cast<uint32_t>(publishSize.height());
-    obs_add_raw_video_callback(&conversion, nativeRawPublish, &capture);
-    capture.attached = true;
+    activeNativeCapture = &capture;
 }
 void stopNativeCapture(NativePublishCapture &capture)
 {
     publishing = false;
-    if (capture.attached) obs_remove_raw_video_callback(nativeRawPublish, &capture);
-    capture.attached = false;
-    obs_set_output_source(0, nullptr);
+    if (activeNativeCapture == &capture) activeNativeCapture = nullptr;
+    video_scaler_destroy(capture.scaler); capture.scaler = nullptr; capture.size = {};
 }
 void nativeWorker(QCoreApplication *app, HMODULE module)
 {
@@ -565,7 +607,9 @@ void nativeWorker(QCoreApplication *app, HMODULE module)
     auto advance = [&] {
         if (feedRevoked || listener.revoked()) return false;
         if (peer.needsPublish()) {
-            if (!commands->publishVideo(publishSize.width(), publishSize.height(), trace).succeeded()) {
+            QSize size;
+            QMetaObject::invokeMethod(app, [&] { size = publishSize; }, Qt::BlockingQueuedConnection);
+            if (!commands->publishVideo(size.width(), size.height(), trace).succeeded()) {
                 fail(QStringLiteral("平台 RTC 视频发布失败")); return false;
             }
             if (feedRevoked || listener.revoked()) return false;
@@ -785,11 +829,13 @@ int main(int argc, char **argv)
         publishSize = QSize(args.at(widthArg + 1).toInt(&widthOk), args.at(heightArg + 1).toInt(&heightOk));
         if (!widthOk || !heightOk || !rtcspec::validPublishSize(publishSize)) { fail(QStringLiteral("平台 RTC 视频尺寸无效")); return 2; }
     }
+    legacyCanvasSize = publishSize;
     const bool ipcTest = args.contains("--self-test-ipc");
     const bool selfTest = args.contains("--self-test") || ipcTest;
     rtcruntime::Description description;
     const bool identified = rtcruntime::identify(runtime, &description);
     const bool currentRuntime = identified && description.backend == rtcruntime::Backend::Colive815;
+    nativeBackend = currentRuntime;
     const bool nativeIpcProbe = args.contains("--probe-native-ipc");
     const bool nativeProbe = args.contains("--probe-native-init") || nativeIpcProbe || (currentRuntime && selfTest && !ipcTest);
     const bool moduleProbe = args.contains("--probe-module") || nativeProbe;
@@ -872,15 +918,17 @@ int main(int argc, char **argv)
                     { QPainter painter(&marker); painter.fillRect(marker.width() / 2, 0, marker.width() / 2, marker.height(), Qt::blue); }
                     QByteArray markerData; rtcwire::append32(markerData, static_cast<quint32>(marker.width())); rtcwire::append32(markerData, static_cast<quint32>(marker.height()));
                     markerData.append(reinterpret_cast<const char *>(marker.constBits()), marker.sizeInBytes()); inputFrame(markerData);
-                    // This process owns its entire libobs output. Its sole
-                    // channel is the cropped private input, never a composite.
-                    obs_set_output_source(0, obs_scene_get_source(inputScene));
-                    auto *actual = obs_get_output_source(0);
-                    result["private_input_scope"] = actual == obs_scene_get_source(inputScene); obs_source_release(actual);
-                    NativeRawProbe probe; probe.media = nativeMedia.object; probe.source = nativeSource;
-                    video_scale_info conversion{}; conversion.format = VIDEO_FORMAT_I420; conversion.colorspace = VIDEO_CS_709;
-                    conversion.range = VIDEO_RANGE_PARTIAL; conversion.width = static_cast<uint32_t>(publishSize.width()); conversion.height = static_cast<uint32_t>(publishSize.height());
-                    obs_add_raw_video_callback(&conversion, nativeRawProbe, &probe);
+                    NativePublishCapture probe; probe.media = nativeMedia.object; probe.probeSource = nativeSource;
+                    startNativeCapture(probe);
+                    result["private_input_scope"] = activeNativeCapture == &probe && obs_obj_is_private(inputSource) &&
+                        obs_obj_is_private(obs_scene_get_source(inputScene));
+                    inputFrame(markerData);
+                    // Like production captureRemotes(), consume the async
+                    // native source on every tick. A lone injected frame can
+                    // otherwise expire before the final readback.
+                    QTimer probeRender;
+                    QObject::connect(&probeRender, &QTimer::timeout, &app, [nativeSource] { renderSource(nativeSource); });
+                    probeRender.start(10);
                     if (nativeIpcProbe) {
                         { std::lock_guard lock(membershipMutex); localUid = "1"; expectedUid = "2"; }
                         std::thread inspector(inspectNativeInput, &app, nativeSource);
@@ -888,14 +936,14 @@ int main(int argc, char **argv)
                         send({{"event", "offline-ready"}, {"sdk_initialized", true}, {"join_attempted", false}});
                         app.exec(); inspector.join(); CancelSynchronousIo(input.native_handle()); input.join();
                     } else { QTimer::singleShot(350, &app, &QCoreApplication::quit); app.exec(); }
-                    obs_remove_raw_video_callback(nativeRawProbe, &probe);
-                    obs_set_output_source(0, nullptr);
+                    probeRender.stop();
+                    stopNativeCapture(probe);
                     const QImage image = renderSource(nativeSource);
                     const QColor left = image.isNull() ? QColor{} : image.pixelColor(0, 0);
                     const QColor right = image.isNull() ? QColor{} : image.pixelColor(image.width() - 1, image.height() - 1);
                     result["native_source_frame_readback"] = image.size() == publishSize &&
                         (nativeIpcProbe || (left.red() > 240 && left.blue() < 16 && right.blue() > 240 && right.red() < 16));
-                    result["native_media_callback_frames"] = static_cast<qint64>(probe.frames.load());
+                    result["native_media_callback_frames"] = static_cast<qint64>(probe.frames);
                     result["source_frame_origin"] = "offline-obs-i420-source-input";
                     result["width"] = image.width(); result["height"] = image.height();
                 }

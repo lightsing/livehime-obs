@@ -49,6 +49,8 @@ int main(int argc, char **argv)
     int errors = 0; QObject::connect(&rtc, &VideoLinkRtc::error, &app, [&](const QString &) { ++errors; });
     check(!rtc.start({}) && errors == 1 && !rtc.active(), "invalid grant never starts helper or media");
     check(!rtc.start(fields, {1920, 1920}) && errors == 2 && !rtc.active(), "invalid dimensions never initialize runtime");
+    rtc.setPublishSize({640, 720}); rtc.setPublishSize({0, 0});
+    check(errors == 2 && !rtc.active(), "idle size updates cannot start a transport or emit errors");
     QElapsedTimer timer; timer.start(); rtc.stop();
     check(timer.elapsed() < 100, "idle stop is immediate");
     if (argc < 2 || QString::fromLocal8Bit(argv[1]).isEmpty()) { VideoLinkRtc::shutdown(); return 0; }

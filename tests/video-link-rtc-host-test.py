@@ -128,6 +128,27 @@ try:
         time.sleep(.05)
     else:
         raise AssertionError("external ROI never reached the real official source through stdin")
+    # 5.15 keeps its live encoder dimensions, while the newly approved crop is
+    # fitted whole into that canvas. Its old portrait rectangle cannot persist.
+    process.stdin.write(command("set-publish-size", width=1000, height=800))
+    row = bytes((255, 255, 0, 255)) * 250 + bytes((255, 0, 255, 255)) * 250
+    body = b"\x02" + struct.pack(">II", 500, 400) + row * 400
+    process.stdin.write(struct.pack(">I", len(body)) + body); process.stdin.flush()
+    for attempt in range(15):
+        process.stdin.write(command("probe-frame")); process.stdin.flush()
+        _, frame = until(lambda item: item[0] == 2)
+        uid_size = struct.unpack(">I", frame[:4])[0]
+        width, height = struct.unpack(">II", frame[4 + uid_size:12 + uid_size])
+        assert (width, height) == (720, 1280), "legacy live encoder canvas changed"
+        pixels = frame[12 + uid_size:]
+        pixel = lambda x, y: pixels[(y * width + x) * 4:(y * width + x) * 4 + 4]
+        if pixel(180, 640) == bytes((255, 255, 0, 255)) and pixel(540, 640) == bytes((255, 0, 255, 255)):
+            assert pixel(360, 0) == bytes((0, 0, 0, 255)) and pixel(360, 1279) == bytes((0, 0, 0, 255))
+            assert pixel(0, 400) == bytes((255, 255, 0, 255)) and pixel(719, 880) == bytes((255, 0, 255, 255))
+            break
+        time.sleep(.05)
+    else:
+        raise AssertionError("legacy live crop update never reached its fixed encoder canvas")
     process.stdin.write(command("probe-peer", uid="2")); process.stdin.flush()
     assert until(lambda item: item[0] == 1 and item[1].get("event") == "probe-peer")[1]["accepted"]
     process.stdin.write(command("probe-peer", uid="3")); process.stdin.flush()

@@ -2,56 +2,55 @@
 
 #include <QJsonObject>
 #include <QSize>
+#include "rtc-host/video-spec.hpp"
+#include <algorithm>
+#include <cmath>
 
 namespace livehime {
-// One run's raw video contract is shared by the RTC helper and Program capture.
-// Server updates may change the next requested format while the active run
-// retains the exact dimensions both sides were started with.
+// Native scene sizes persist across calls in the same account and room. A
+// complete RTC resolution update replaces both orientations together.
 class VideoLinkCaptureFormat final {
 public:
-    static QSize resolve(QSize program, const QJsonObject &streamControl)
+    static QSize initialSize(QSize program)
     {
-        // Native 8.15 GetSceneInfo RVA 0x3e3489 uses width > height for
-        // horizontal, so square canvases follow the vertical branch too.
-        const bool portrait = program.isValid() && program.width() <= program.height();
-        QSize size = portrait ? QSize(720, 1280) : QSize(1280, 720);
-        const auto resolution = streamControl.value("pub_sub_control").toObject().value("rtc_resolution").toObject();
-        const auto width = resolution.value(portrait ? "vertical_width" : "horizontal_width").toInt();
-        const auto height = resolution.value(portrait ? "vertical_height" : "horizontal_height").toInt();
-        if (width >= 64 && width <= 1920 && height >= 64 && height <= 1920 && width % 4 == 0 && height % 2 == 0 &&
-            qint64(width) * height <= 2073600)
-            size = QSize(width, height);
-        return size;
+        // 8.15 ctor RVA 0x3c65c8..0x3c65e0 primes these scene dimensions.
+        return portrait(program) ? QSize(720, 1152) : QSize(1000, 800);
     }
     void request(QSize program, const QJsonObject &streamControl)
     {
-        requested_ = resolve(program, streamControl);
+        const auto resolution = streamControl.value("pub_sub_control").toObject().value("rtc_resolution").toObject();
+        const QSize horizontal(resolution.value("horizontal_width").toInt(), resolution.value("horizontal_height").toInt());
+        const QSize vertical(resolution.value("vertical_width").toInt(), resolution.value("vertical_height").toInt());
+        // Native UpdateSceneInfo 0x3d271c..0x3d2764 requires all four values.
+        if (horizontal.width() > 0 && horizontal.height() > 0 && vertical.width() > 0 && vertical.height() > 0) {
+            horizontal_ = horizontal;
+            vertical_ = vertical;
+        }
+        requested_ = portrait(program) ? vertical_ : horizontal_;
     }
     QSize requested() const
     {
         return requested_;
     }
-    QSize effective() const
+    QSize transportSize() const
     {
-        return active_.isValid() ? active_ : requested_;
+        if (rtcspec::validPublishSize(requested_)) return requested_;
+        // Crop geometry follows the native dimensions exactly. Only the raw
+        // frame envelope is scaled/aligned; capture and RTC aspect-fit inside it.
+        const double width = requested_.width(), height = requested_.height();
+        const double scale = std::min({1.0, 1920.0 / width, 1920.0 / height,
+                                       std::sqrt(double(rtcspec::MaxPixels) / width / height)});
+        return QSize(std::max(64, int(width * scale) / 4 * 4),
+                     std::max(64, int(height * scale) / 2 * 2));
     }
-    QSize freeze()
-    {
-        if (!active_.isValid())
-            active_ = requested_;
-        return active_;
-    }
-    void release()
-    {
-        active_ = {};
-    }
-    bool pendingChange() const
-    {
-        return active_.isValid() && active_ != requested_;
-    }
-
 private:
-    QSize requested_{1280, 720};
-    QSize active_;
+    static bool portrait(QSize program)
+    {
+        // Native GetSceneInfo 0x3e3489 uses width > height for horizontal.
+        return program.width() > 0 && program.height() > 0 && program.width() <= program.height();
+    }
+    QSize horizontal_{initialSize({})};
+    QSize vertical_{initialSize(QSize(1, 1))};
+    QSize requested_{horizontal_};
 };
 } // namespace livehime

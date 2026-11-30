@@ -11,11 +11,13 @@
 #include <QTimer>
 
 #include <chrono>
+#include <algorithm>
 #include <condition_variable>
 #include <cstring>
 #include <iostream>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace {
 using namespace std::chrono_literals;
@@ -312,6 +314,62 @@ int main(int argc, char **argv)
               "restart clears stale peer and leaves original Program intact");
         media.stop();
         media.stop();
+        // Hold an actual captured frame inside the worker while the UI changes
+        // the crop/format. Its original revision must survive both delivery
+        // stages, so the host can discard it immediately before RTC submission.
+        for (const bool resize : {false, true}) {
+            std::mutex mailboxMutex;
+            std::condition_variable mailboxChanged;
+            std::vector<livehime::VideoLinkMedia::CapturedFrame> mailbox;
+            bool blocked = false, release = false;
+            check(media.setCaptureFormat(QSize(640, 360), 30), "configure revision barrier fixture");
+            check(media.startRevisioned(QRectF(0.25, 0.25, 0.5, 0.5),
+                [&](livehime::VideoLinkMedia::CapturedFrame frame) {
+                    std::unique_lock lock(mailboxMutex);
+                    if (!blocked) {
+                        blocked = true;
+                        mailboxChanged.notify_all();
+                        mailboxChanged.wait(lock, [&] { return release; });
+                    }
+                    mailbox.push_back(std::move(frame));
+                    mailboxChanged.notify_all();
+                }), "start revisioned real capture fixture");
+            {
+                std::unique_lock lock(mailboxMutex);
+                check(mailboxChanged.wait_for(lock, 5s, [&] { return blocked; }), "block old frame after actual capture before mailbox delivery");
+            }
+            const auto previousRevision = media.captureRevision();
+            media.setCrop(QRectF(0.25, 0.25, 0.5, 0.5));
+            check(media.setCaptureFormat(QSize(640, 360), 30) && media.captureRevision() == previousRevision,
+                  "identical crop and format do not invalidate frames or reset capture");
+            if (resize) check(media.setCaptureFormat(QSize(320, 180), 30), "resize capture while old worker frame is in flight");
+            else media.setCrop(QRectF(0, 0, 0.2, 0.2));
+            const auto currentRevision = media.captureRevision();
+            check(currentRevision != previousRevision, "crop or format update invalidates already captured frames");
+            {
+                std::lock_guard lock(mailboxMutex);
+                release = true;
+            }
+            mailboxChanged.notify_all();
+            {
+                std::unique_lock lock(mailboxMutex);
+                check(mailboxChanged.wait_for(lock, 5s, [&] {
+                    return std::any_of(mailbox.begin(), mailbox.end(), [&](const auto &frame) {
+                        return frame.revision == currentRevision;
+                    });
+                }), "new revision reaches mailbox after in-flight old capture");
+                check(!mailbox.empty() && mailbox.front().revision == previousRevision &&
+                      mailbox.front().revision != media.captureRevision(),
+                      "old in-flight frame keeps old revision and fails final host submission check");
+                const auto fresh = std::find_if(mailbox.begin(), mailbox.end(), [&](const auto &frame) {
+                    return frame.revision == media.captureRevision();
+                });
+                check(fresh != mailbox.end() && (resize ? fresh->image.size() == QSize(320, 180) :
+                    color(fresh->image, fresh->image.width() / 2, fresh->image.height() / 2, Qt::red)),
+                    "accepted current revision contains only current crop pixels and current format");
+            }
+            media.stop();
+        }
         bool cancelledPreviewCalled = false;
         check(media.requestPreview(&app, [&](QImage) { cancelledPreviewCalled = true; }),
               "request cancellable preview after session stop");

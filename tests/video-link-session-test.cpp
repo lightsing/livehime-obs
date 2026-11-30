@@ -237,8 +237,8 @@ int main(int argc, char **argv)
     retries.takeFirst().done(roster("replacement"));
     check(retriedGrants == 3, "replacement session can admit only its fresh strict roster");
 
-    // Template lifetime follows the approved interaction session, even when
-    // account/room contextVersion never changes between consecutive calls.
+    // Native scene dimensions survive calls and absent snapshots. Only a real
+    // account/room identity change starts from the constructor defaults.
     QList<Call> formatCalls;
     QList<QJsonObject> formats;
     VideoLinkSession formatSession([&](const VideoLinkCommand &command, Callback<QJsonObject> done) {
@@ -251,7 +251,10 @@ int main(int argc, char **argv)
     const QJsonObject firstControl{{"pub_sub_control", QJsonObject{{"rtc_resolution", QJsonObject{
         {"horizontal_width", 960}, {"horizontal_height", 720}, {"vertical_width", 720}, {"vertical_height", 1280}}}}}};
     const QJsonObject updatedControl{{"pub_sub_control", QJsonObject{{"rtc_resolution", QJsonObject{
-        {"horizontal_width", 1280}, {"horizontal_height", 960}}}}}};
+        {"horizontal_width", 1280}, {"horizontal_height", 960}, {"vertical_width", 640}, {"vertical_height", 960}}}}}};
+    VideoLinkCaptureFormat sessionFormat;
+    QObject::connect(&formatSession, &VideoLinkSession::captureFormatChanged, &formatSession,
+                     [&](const QJsonObject &control) { sessionFormat.request(QSize(1920, 1080), control); });
     formatSession.invite(8);
     auto firstJoin = join("format-first");
     auto firstGrant = firstJoin.value("data").toObject(); firstGrant["stream_control"] = firstControl;
@@ -264,47 +267,110 @@ int main(int argc, char **argv)
     formatSession.setMediaState(VideoLinkSession::MediaState::Joined);
     auto update = firstGrant; update["stream_control"] = updatedControl;
     formatSession.receive({QJsonObject{{"cmd", "UNIVERSAL_INTERACT_STREAM_CONTROL"}, {"data", update}}});
-    check(formats.last() == updatedControl, "active owned session template update reaches host policy");
+    check(formats.last() == updatedControl && sessionFormat.requested() == QSize(1280, 960),
+          "active owned session immediately changes requested scene dimensions");
     const int beforeForeignUpdate = formats.size(); update["uid"] = 99;
     formatSession.receive({QJsonObject{{"cmd", "UNIVERSAL_INTERACT_STREAM_CONTROL"}, {"data", update}}});
     check(formats.size() == beforeForeignUpdate, "foreign UID cannot hot-update capture template");
     update["uid"] = 7; update["room_id"] = 999;
     formatSession.receive({QJsonObject{{"cmd", "UNIVERSAL_INTERACT_STREAM_CONTROL"}, {"data", update}}});
     check(formats.size() == beforeForeignUpdate, "foreign explicit room cannot hot-update owned capture template");
+    update["room_id"] = 123; update["biz_session_id"] = "stale-session";
+    formatSession.receive({QJsonObject{{"cmd", "UNIVERSAL_INTERACT_STREAM_CONTROL"}, {"data", update}}});
+    check(formats.size() == beforeForeignUpdate, "stale session cannot hot-update owned capture template");
     formatSession.receive({end("format-first")});
-    check(formats.last().isEmpty() && formatSession.contextVersion() == stableContext,
-          "ending call clears its template without needing account or room change");
+    check(formats.last() == updatedControl && formatSession.contextVersion() == stableContext,
+          "ending a call preserves native scene dimensions in the same account and room");
     formatSession.invite(8);
-    check(formats.last().isEmpty(), "same-room next outgoing call starts without previous template");
+    check(formats.last() == updatedControl, "same-room next outgoing call retains previous scene dimensions");
     formatCalls.takeFirst().done(QJsonObject{{"interact_join_message", join("format-second").value("data")}});
     formatCalls.takeFirst().done(roster("format-second"));
-    check(formats.last().isEmpty() && formatSession.phase() == VideoLinkSession::Phase::Joining,
-          "next admitted call with no server template retains native fallback, never prior call ratio");
+    check(formats.last() == updatedControl && sessionFormat.requested() == QSize(1280, 960) &&
+          formatSession.phase() == VideoLinkSession::Phase::Joining,
+          "next admitted call with missing JOIN and Info resolution preserves previous dimensions");
     formatSession.receive({end("format-second"), invitation("format-third")});
-    check(formats.last().isEmpty() && formatSession.phase() == VideoLinkSession::Phase::Incoming,
-          "fresh incoming session clears template within unchanged account and room");
+    check(formats.last() == updatedControl && formatSession.phase() == VideoLinkSession::Phase::Incoming,
+          "fresh incoming session preserves dimensions within unchanged account and room");
+    formatSession.accept(); formatCalls.takeFirst().done(QJsonObject{});
+    formatSession.receive({join("format-third")});
+    auto snapshot = roster("format-third"); snapshot["stream_control"] = firstControl;
+    formatCalls.takeFirst().done(snapshot);
+    check(formats.last() == firstControl && sessionFormat.requested() == QSize(960, 720),
+          "strictly approved UniversalInfo snapshot can update native dimensions without JOIN resolution");
+    const int beforeContext = formats.size();
+    formatSession.setContext(1, 7, 123, false);
+    check(formats.size() == beforeContext, "same identity gate revocation preserves scene dimensions");
+    formatSession.setContext(2, 7, 999, true);
+    check(formats.size() == beforeContext + 1 && formats.last().isEmpty(),
+          "account or room change invalidates session context independently of per-call lifetime");
 
     VideoLinkCaptureFormat capturePolicy;
+    check(capturePolicy.requested() == QSize(1000, 800) &&
+          VideoLinkCaptureFormat::initialSize({}) == QSize(1000, 800) &&
+          VideoLinkCaptureFormat::initialSize(QSize(1920, 1080)) == QSize(1000, 800) &&
+          VideoLinkCaptureFormat::initialSize(QSize(720, 1280)) == QSize(720, 1152) &&
+          VideoLinkCaptureFormat::initialSize(QSize(1080, 1080)) == QSize(720, 1152),
+          "native constructor primes horizontal vertical and square defaults before preview exists");
+    capturePolicy.request(QSize(1080, 1080), {});
+    check(capturePolicy.requested() == QSize(720, 1152), "cold square selects native vertical scene dimensions");
+    capturePolicy.request(QSize(720, 1280), {});
+    check(capturePolicy.requested() == QSize(720, 1152), "cold portrait selects native vertical scene dimensions");
     capturePolicy.request(QSize(1920, 1080), firstControl);
-    check(capturePolicy.requested() == QSize(960, 720) && capturePolicy.freeze() == QSize(960, 720),
-          "host freezes negotiated non-square template as shared media/helper contract");
+    check(capturePolicy.requested() == QSize(960, 720) && capturePolicy.transportSize() == QSize(960, 720),
+          "complete native quartet updates exact crop and helper dimensions");
     capturePolicy.request(QSize(1920, 1080), updatedControl);
-    check(capturePolicy.pendingChange() && capturePolicy.requested() == QSize(1280, 960) &&
-          capturePolicy.effective() == QSize(960, 720) && capturePolicy.freeze() == QSize(960, 720),
-          "active platform update cannot silently change either side of running raw video contract");
-    capturePolicy.release();
-    check(!capturePolicy.pendingChange() && capturePolicy.freeze() == QSize(1280, 960),
-          "released next run applies actual latest negotiated format");
-    capturePolicy.release(); capturePolicy.request(QSize(1920, 1080), {});
-    check(capturePolicy.freeze() == QSize(1280, 720), "same-room next run without template uses native horizontal fallback");
-    check(VideoLinkCaptureFormat::resolve(QSize(720, 1280), firstControl) == QSize(720, 1280) &&
-          VideoLinkCaptureFormat::resolve(QSize(1080, 1080), {}) == QSize(720, 1280),
-          "portrait and native square orientation choose vertical specifications");
-    auto invalidControl = firstControl;
-    invalidControl["pub_sub_control"] = QJsonObject{{"rtc_resolution", QJsonObject{
-        {"horizontal_width", 1920}, {"horizontal_height", 1920}}}};
-    check(VideoLinkCaptureFormat::resolve(QSize(1920, 1080), invalidControl) == QSize(1280, 720),
-          "unsupported platform dimensions fall back within shared provider/capture limits");
+    check(capturePolicy.requested() == QSize(1280, 960), "live platform update changes dimensions without a next-call freeze");
+    capturePolicy.request(QSize(1920, 1080), {});
+    check(capturePolicy.requested() == QSize(1280, 960), "absent RTC resolution preserves latest horizontal pair");
+    capturePolicy.request(QSize(1080, 1080), {});
+    check(capturePolicy.requested() == QSize(640, 960), "rotation and square select stored vertical pair without another update");
+    for (const auto &field : {"horizontal_width", "horizontal_height", "vertical_width", "vertical_height"}) {
+        for (const auto &invalid : {QJsonValue(), QJsonValue(0), QJsonValue(-1), QJsonValue(640.5), QJsonValue("640")}) {
+            auto resolution = firstControl.value("pub_sub_control").toObject().value("rtc_resolution").toObject();
+            resolution[field] = invalid;
+            const QJsonObject invalidControl{{"pub_sub_control", QJsonObject{{"rtc_resolution", resolution}}}};
+            capturePolicy.request(QSize(1920, 1080), invalidControl);
+            check(capturePolicy.requested() == QSize(1280, 960), "invalid or partial native quartet leaves horizontal pair unchanged");
+            capturePolicy.request(QSize(720, 1280), {});
+            check(capturePolicy.requested() == QSize(640, 960), "invalid or partial native quartet leaves vertical pair unchanged atomically");
+        }
+    }
+    capturePolicy.request(QSize(1920, 1080), QJsonObject{{"unrelated_control", QJsonObject{{"width", 320}}}});
+    check(capturePolicy.requested() == QSize(1280, 960), "unrelated controls preserve native dimensions");
+    capturePolicy.request(QSize(1920, 1080), QJsonObject{{"pub_sub_control", QJsonObject{{"rtc_resolution", QJsonObject{
+        {"horizontal_width", 1920}, {"horizontal_height", 1080}}}}}});
+    check(capturePolicy.requested() == QSize(1280, 960), "horizontal-only resolution cannot replace either native pair");
+    const QJsonObject unaligned{{"pub_sub_control", QJsonObject{{"rtc_resolution", QJsonObject{
+        {"horizontal_width", 642}, {"horizontal_height", 721}, {"vertical_width", 721}, {"vertical_height", 1153}}}}}};
+    capturePolicy.request(QSize(1920, 1080), unaligned);
+    check(capturePolicy.requested() == QSize(642, 721) && capturePolicy.transportSize() == QSize(640, 720),
+          "positive unaligned native dimensions retain exact crop ratio with a separate safe frame envelope");
+    const QJsonObject oversized{{"pub_sub_control", QJsonObject{{"rtc_resolution", QJsonObject{
+        {"horizontal_width", 7680}, {"horizontal_height", 4320}, {"vertical_width", 4320}, {"vertical_height", 7680}}}}}};
+    capturePolicy.request(QSize(1920, 1080), oversized);
+    check(capturePolicy.requested() == QSize(7680, 4320) && capturePolicy.transportSize() == QSize(1920, 1080),
+          "large positive native dimensions retain exact crop ratio and scale into helper limits");
+    capturePolicy = VideoLinkCaptureFormat{};
+    capturePolicy.request(QSize(720, 1280), {});
+    check(capturePolicy.requested() == QSize(720, 1152), "identity reset restores both native constructor pairs");
+
+    QList<Call> reentryCalls;
+    VideoLinkSession reentry([&](const VideoLinkCommand &command, Callback<QJsonObject> done) {
+        reentryCalls.append({command, std::move(done)});
+    });
+    int reentryGrants = 0, reentryFormats = 0;
+    QObject::connect(&reentry, &VideoLinkSession::joinGranted, &reentry, [&](const QJsonObject &) { ++reentryGrants; });
+    QObject::connect(&reentry, &VideoLinkSession::captureFormatChanged, &reentry, [&](const QJsonObject &control) {
+        if (control.isEmpty()) return;
+        ++reentryFormats;
+        reentry.setContext(2, 7, 999, true);
+    });
+    reentry.setContext(1, 7, 123, true); reentry.invite(8);
+    reentryCalls.takeFirst().done(QJsonObject{{"interact_join_message", firstGrant}});
+    auto reentrySnapshot = roster("format-first"); reentrySnapshot["stream_control"] = updatedControl;
+    reentryCalls.takeFirst().done(reentrySnapshot);
+    check(reentryFormats == 1 && reentryGrants == 0 && reentry.phase() == VideoLinkSession::Phase::Idle,
+          "format callback changing identity cannot apply stale snapshot or admit old grant");
 
     VideoLinkCommand c{VideoLinkOp::Invite, 7, 123, 8, {}, 0};
     auto request = protocol::videoLink(c, "csrf", 1700000000);

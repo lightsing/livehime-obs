@@ -77,8 +77,10 @@ void aspect(QRectF crop, QSize source, double expected)
     if (!crop.isValid())
         std::fprintf(stderr, "Invalid crop for %dx%d at ratio %.8f\n", source.width(), source.height(), expected);
     check(crop.isValid(), "valid crop");
-    check(near(crop.width() * source.width() / (crop.height() * source.height()), expected, 1e-6),
-          "aspect is fixed in original pixels");
+    const double width = crop.width() * source.width(), height = crop.height() * source.height();
+    // Native dimensions use integer division on the constrained axis.
+    check(std::min(std::abs(width - height * expected), std::abs(height - width / expected)) < 1.0 + 1e-6,
+          "aspect follows native integer pixel rounding");
     check(crop.x() >= -1e-8 && crop.y() >= -1e-8 && crop.right() <= 1 + 1e-8 && crop.bottom() <= 1 + 1e-8,
           "crop stays within Program");
 }
@@ -169,19 +171,41 @@ int main(int argc, char **argv)
     check(!window.selectedCrop().isValid() && !invite->isEnabled() && crops.isEmpty(),
           "centered default is a draft until explicit confirm");
     confirm->click();
-    aspect(window.selectedCrop(), QSize(1920, 1080), 16.0 / 9);
-    check(window.selectedCrop() == QRectF(0, 0, 1, 1) && invite->isEnabled(),
-          "native landscape fallback16:9 fits matching Program");
-    window.setCaptureAspectRatio(QSize(4, 3));
-    aspect(window.selectedCrop(), QSize(1920, 1080), 4.0 / 3);
-    check(near(window.selectedCrop().x(), .125) && near(window.selectedCrop().width(), .75),
-          "4:3 template centers and shrinks approved16:9 region");
-    const QRectF beforeKey = window.selectedCrop();
+    aspect(window.selectedCrop(), QSize(1920, 1080), 5.0 / 4);
+    const QRectF nativeLandscape(285.0 / 1920, 0, 1350.0 / 1920, 1);
+    check(window.selectedCrop() == nativeLandscape && invite->isEnabled(),
+          "native landscape initial1000x800 gives1350x1080 at285,0");
+    window.setCaptureAspectRatio(QSize(640, 720));
+    const QRectF narrowCentered(480.0 / 1920, 0, 960.0 / 1920, 1);
+    check(window.selectedCrop() == narrowCentered,
+          "new640x720 template immediately gives960x1080 at480,0");
+    window.setCaptureAspectRatio(QSize(1000, 800));
+    check(window.selectedCrop() == nativeLandscape, "A to B to A restores original consent without nested shrinking");
+    window.setCaptureAspectRatio(QSize(640, 720));
+    const auto beforeKey = window.selectedCrop();
     key(canvas, Qt::Key_Right);
     check(window.selectedCrop() == beforeKey, "editing leaves active shared crop unchanged until confirm");
+    const auto draftLabel = selection->text();
+    window.setCaptureAspectRatio({});
+    check(selection->text() == draftLabel, "absent RTC update preserves pending manual position");
+    window.setCaptureAspectRatio(QSize(0, 0));
+    window.setCaptureAspectRatio(QSize(0, 720));
+    check(selection->text() == draftLabel, "zero-valued RTC dimensions preserve latest frame and draft");
+    window.setCaptureAspectRatio(QSize(1280, 1440));
+    check(selection->text() == draftLabel, "equivalent template preserves pending manual position");
     confirm->click();
     check(near(window.selectedCrop().x() - beforeKey.x(), 1.0 / 1920),
           "keyboard step is one original pixel, not thumbnail pixel");
+    const auto manualNarrow = window.selectedCrop();
+    window.setCaptureAspectRatio(QSize(1000, 800));
+    aspect(window.selectedCrop(), QSize(1920, 1080), 5.0 / 4);
+    check(manualNarrow.adjusted(-1e-9, -1e-9, 1e-9, 1e-9).contains(window.selectedCrop()),
+          "widening template immediately sends aspect-correct subset inside last explicit consent");
+    check(selection->text().contains(QStringLiteral("1350 × 1080")) &&
+              selection->text().contains(QStringLiteral("待确认")),
+          "pending blue frame has native full size even when active consent subset is smaller");
+    window.setCaptureAspectRatio(QSize(640, 720));
+    check(window.selectedCrop() == manualNarrow, "manual position survives A to B to A without cumulative shrink");
     const auto beforeResolutionChange = window.selectedCrop();
     window.setProgramPreview(preview(QSize(3840, 2160)));
     check(window.selectedCrop() == beforeResolutionChange, "same-aspect Program resize preserves normalized consent");
@@ -190,70 +214,71 @@ int main(int argc, char **argv)
     check(near(window.selectedCrop().x() - beforeResolutionChange.x(), 1.0 / 3840),
           "keyboard follows updated original dimensions rather than stale thumbnail dimensions");
     window.setProgramPreview(preview(QSize(1920, 1080)));
-    const QRectF beforeDrag = window.selectedCrop();
+    const auto beforeDrag = window.selectedCrop();
     const auto frame = frameOf(canvas, QSize(1920, 1080));
-    const auto corner = point(frame, beforeDrag.bottomRight());
-    mouse(canvas, QEvent::MouseButtonPress, corner);
-    mouse(canvas, QEvent::MouseMove, corner - QPointF(70, 50));
-    window.setCaptureAspectRatio(QSize(8, 6));
-    mouse(canvas, QEvent::MouseButtonRelease, corner - QPointF(70, 50));
-    check(window.selectedCrop() == beforeDrag, "resize remains draft");
-    const auto pendingSelection = selection->text();
-    check(pendingSelection.contains(QStringLiteral("待确认")), "equivalent aspect refresh preserves ongoing resize");
-    window.setCaptureAspectRatio(QSize(1280, 960));
-    check(selection->text() == pendingSelection, "equivalent platform dimensions preserve unconfirmed proposal");
+    const auto center = point(frame, beforeDrag.center());
+    mouse(canvas, QEvent::MouseButtonPress, center);
+    mouse(canvas, QEvent::MouseMove, center + QPointF(25, 0));
+    window.setCaptureAspectRatio(QSize(1280, 1440));
+    mouse(canvas, QEvent::MouseButtonRelease, center + QPointF(25, 0));
+    check(window.selectedCrop() == beforeDrag && selection->text().contains(QStringLiteral("待确认")),
+          "equivalent aspect refresh preserves ongoing fixed-frame drag as draft");
+    const auto pendingDrag = selection->text();
+    window.setCaptureAspectRatio({});
+    check(selection->text() == pendingDrag, "absent update preserves completed drag proposal");
     cancel->click();
+    check(selection->text().contains(QStringLiteral("已确认")) && window.selectedCrop() == beforeDrag,
+          "cancel restores prior approved position");
+    mouse(canvas, QEvent::MouseButtonPress, center);
+    mouse(canvas, QEvent::MouseMove, center + QPointF(25, 0));
+    mouse(canvas, QEvent::MouseButtonRelease, center + QPointF(25, 0));
     confirm->click();
-    check(window.selectedCrop() == beforeDrag, "cancel restores prior approved selection");
-    mouse(canvas, QEvent::MouseButtonPress, corner);
-    mouse(canvas, QEvent::MouseMove, corner - QPointF(70, 50));
-    mouse(canvas, QEvent::MouseButtonRelease, corner - QPointF(70, 50));
+    check(window.selectedCrop().size() == beforeDrag.size() && window.selectedCrop().x() > beforeDrag.x(),
+          "mouse dragging repositions fixed size without resizing");
+    const auto beforeControlKey = window.selectedCrop();
+    key(canvas, Qt::Key_Left, Qt::ControlModifier);
     confirm->click();
-    aspect(window.selectedCrop(), QSize(1920, 1080), 4.0 / 3);
-    check(window.selectedCrop().width() < beforeDrag.width(), "corner resizing preserves template aspect");
-    const auto beforeUpdate = window.selectedCrop();
-    VideoLinkCaptureFormat format;
-    format.request(QSize(1920, 1080), QJsonObject{{"pub_sub_control", QJsonObject{{"rtc_resolution", QJsonObject{
-        {"horizontal_width", 1280}, {"horizontal_height", 960}}}}}});
-    format.freeze();
-    format.request(QSize(1920, 1080), QJsonObject{{"pub_sub_control", QJsonObject{{"rtc_resolution", QJsonObject{
-        {"horizontal_width", 700}, {"horizontal_height", 1000}}}}}});
-    window.setCaptureAspectRatio(format.effective());
-    check(window.selectedCrop() == beforeUpdate, "active requested template update preserves frozen run ROI aspect");
-    format.release(); window.setCaptureAspectRatio(format.effective());
-    aspect(window.selectedCrop(), QSize(1920, 1080), .7);
-    check(beforeUpdate.adjusted(-1e-9, -1e-9, 1e-9, 1e-9).contains(window.selectedCrop()),
-          "new non-square template never expands previous consent");
+    check(window.selectedCrop().size() == beforeControlKey.size(), "Ctrl direction cannot arbitrarily resize native frame");
     key(canvas, Qt::Key_Delete);
     check(!window.selectedCrop().isValid() && !crops.last().isValid() && !invite->isEnabled(),
           "Delete immediately withdraws consent");
-    window.setCaptureAspectRatio({});
+    // New context selects native initial vertical dimensions without a prior RTC template.
+    session.setContext(11, 7, 123, true);
     window.setProgramPreview(preview(QSize(720, 1280)));
     confirm->click();
-    aspect(window.selectedCrop(), QSize(720, 1280), 9.0 / 16);
-    check(window.selectedCrop() == QRectF(0, 0, 1, 1), "portrait native fallback fits portrait Program");
+    aspect(window.selectedCrop(), QSize(720, 1280), 5.0 / 8);
+    check(window.selectedCrop() == QRectF(0, 64.0 / 1280, 1, 1152.0 / 1280),
+          "portrait native initial720x1152 is centered at0,64");
+    key(canvas, Qt::Key_Down, Qt::ShiftModifier);
+    confirm->click();
+    check(near(window.selectedCrop().y(), 74.0 / 1280), "portrait fixed frame moves vertically in original pixels");
     window.setProgramPreview(preview(QSize(1080, 1080)));
+    check(!window.selectedCrop().isValid(), "Program aspect change clears approval");
     confirm->click();
-    aspect(window.selectedCrop(), QSize(1080, 1080), 9.0 / 16);
-    check(near(window.selectedCrop().x(), 7.0 / 32) && near(window.selectedCrop().height(), 1),
-          "native strict width>height orientation centers vertical fallback inside square Program");
+    check(near(window.selectedCrop().width() * 1080, 675) && near(window.selectedCrop().x() * 1080, 202),
+          "square Program uses vertical native ratio with integer size and floor centering");
     window.setProgramPreview(preview(QSize(400, 100)));
-    check(!window.selectedCrop().isValid(), "orientation change clears approval");
     confirm->click();
-    aspect(window.selectedCrop(), QSize(400, 100), 16.0 / 9);
-    check(near(window.selectedCrop().height(), 1) && near(window.selectedCrop().width(), 4.0 / 9),
-          "ultrawide crop uses pixel aspect instead of normalized aspect");
+    check(near(window.selectedCrop().height(), 1) && near(window.selectedCrop().width(), 125.0 / 400),
+          "ultrawide crop fills height at native horizontal ratio");
     window.setProgramPreview(preview(QSize(100, 400)));
     confirm->click();
-    aspect(window.selectedCrop(), QSize(100, 400), 9.0 / 16);
-    check(near(window.selectedCrop().width(), 1) && near(window.selectedCrop().height(), 4.0 / 9),
-          "ultratall crop uses pixel aspect");
+    aspect(window.selectedCrop(), QSize(100, 400), 5.0 / 8);
+    check(near(window.selectedCrop().width(), 1) && near(window.selectedCrop().height(), .4),
+          "ultratall crop fills width at native vertical ratio");
     window.setCaptureAspectRatio(QSize(3, 4));
     aspect(window.selectedCrop(), QSize(100, 400), 3.0 / 4);
     window.setProgramPreview(preview(QSize(1920, 1080)));
     window.setCaptureAspectRatio(QSize(4, 3));
     confirm->click();
     check(selection->text().contains(QStringLiteral("像素")), "selection reports source pixel units");
+    const auto beforeExtreme = window.selectedCrop();
+    window.setCaptureAspectRatio(QSize(1, 2000000000));
+    check(!window.selectedCrop().isValid() && !confirm->isEnabled(),
+          "unrepresentable subpixel RTC crop suspends sharing rather than changing authorized bounds");
+    window.setCaptureAspectRatio(QSize(4, 3));
+    check(window.selectedCrop() == beforeExtreme && confirm->isEnabled(),
+          "representable RTC update restores consent after extreme template without permanently killing selection");
     if (!screenshot.isEmpty())
         check(window.grab().save(screenshot), "save screenshot");
     session.setContext(2, 7, 124, true);
@@ -307,10 +332,12 @@ int main(int argc, char **argv)
     window.setTransportStatus(false, "x");
     check(!runtime->isVisibleTo(&window), "runtime directory cannot change during a call");
     window.setTransportStatus(true, QString());
-    window.setTransportStatus(true, QStringLiteral("平台视频规格已更新；重新连线后应用新规格。"));
-    check(child<QLabel>(window, "videoLinkTransport")->isVisibleTo(&window) &&
-              child<QLabel>(window, "videoLinkTransport")->text().contains(QStringLiteral("重新连线")),
-          "running call displays deferred platform format update without hiding it as available transport");
+    const auto connectedConsent = window.selectedCrop();
+    window.setCaptureAspectRatio(QSize(640, 720));
+    aspect(window.selectedCrop(), QSize(1920, 1080), 8.0 / 9);
+    check(session.phase() == VideoLinkSession::Phase::Connected &&
+              connectedConsent.adjusted(-1e-9, -1e-9, 1e-9, 1e-9).contains(window.selectedCrop()),
+          "running call applies latest RTC framing immediately without losing consent or connection");
     window.setTransportStatus(true, QString());
     check(child<QLabel>(window, "videoLinkPhase")->text() == session.phaseLabel(), "phase text comes from the session");
     window.close();
@@ -331,7 +358,7 @@ int main(int argc, char **argv)
     for (auto *text : window.findChildren<QLabel *>())
         check(text->textFormat() == Qt::PlainText, "labels are plain text");
 
-    std::puts("PASS: native fixed pixel aspect, source metadata, consent, template shrink, portrait, keyboard, runtime "
+    std::puts("PASS: native fixed frame, source metadata, consent, live template updates, portrait, keyboard, runtime "
               "setup");
     return 0;
 }

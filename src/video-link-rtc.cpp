@@ -191,6 +191,8 @@ struct VideoLinkRtc::Impl {
     QByteArray input;
     QJsonObject pendingJoin;
     QString expectedPeer;
+    QSize publishSize;
+    bool ready = false;
     bool running = false;
     bool connected = false;
     bool stopping = false;
@@ -244,6 +246,8 @@ struct VideoLinkRtc::Impl {
                 const auto event = QJsonDocument::fromJson(payload).object();
                 const auto name = event.value("event").toString();
                 if (name == "ready") {
+                    ready = true;
+                    process->write(rtcwire::json({{"op", "set-publish-size"}, {"width", publishSize.width()}, {"height", publishSize.height()}}));
                     process->write(rtcwire::json({{"op", "start"}, {"join", pendingJoin}}));
                     pendingJoin = {};
                     heartbeat.start();
@@ -345,6 +349,7 @@ bool VideoLinkRtc::start(const QJsonObject &join, QSize publishSize)
     const auto peer = join.value("expected_peer_uid").toString();
     const auto token = join.value("join_token").toString();
     impl_->expectedPeer = peer;
+    impl_->publishSize = publishSize; impl_->ready = false;
     // Retain only the fields used by the official transport, never cookies.
     impl_->pendingJoin = {{"uid", uid}, {"expected_peer_uid", peer}, {"join_token", token},
         {"rtc_channel_id", join.value("rtc_channel_id").toString()}};
@@ -356,6 +361,15 @@ bool VideoLinkRtc::start(const QJsonObject &join, QSize publishSize)
     impl_->process->start(helperPath(), {"--runtime-root", runtimeRoot(), "--obs-root", obsRoot(),
         "--publish-width", QString::number(publishSize.width()), "--publish-height", QString::number(publishSize.height())});
     return true;
+}
+void VideoLinkRtc::setPublishSize(QSize publishSize)
+{
+    if (!impl_->running || !rtcspec::validPublishSize(publishSize) || impl_->publishSize == publishSize) return;
+    impl_->publishSize = publishSize;
+    // All writes run on the owning thread, preserving the size/frame boundary.
+    // Before ready, read() sends the most recent size ahead of JOIN instead.
+    if (impl_->ready && impl_->process)
+        impl_->process->write(rtcwire::json({{"op", "set-publish-size"}, {"width", publishSize.width()}, {"height", publishSize.height()}}));
 }
 void VideoLinkRtc::sendVideoFrame(const QImage &croppedFrame)
 {
@@ -370,7 +384,7 @@ void VideoLinkRtc::sendVideoFrame(const QImage &croppedFrame)
 void VideoLinkRtc::stop()
 {
     const bool wasRunning = impl_->running;
-    impl_->stopping = true; impl_->running = false; impl_->connected = false; impl_->pendingJoin = {};
+    impl_->stopping = true; impl_->ready = false; impl_->running = false; impl_->connected = false; impl_->pendingJoin = {};
     impl_->heartbeat.stop(); impl_->timeout.stop();
     auto *process = impl_->process.data();
     impl_->process.clear();

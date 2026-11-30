@@ -51,9 +51,12 @@ private:
     VideoLinkRuntimeAcquisition *acquisition_ = nullptr;
     QJsonObject streamControl_;
     VideoLinkCaptureFormat captureFormat_;
-    quint64 captureContext_ = 0;
+    quint64 captureAccountEpoch_ = 0;
+    qint64 captureUid_ = 0, captureRoom_ = 0;
+    QSize mediaCaptureSize_;
     QString runtimeDetails_, pendingRuntime_, pendingRuntimeDetails_;
     bool manualRuntime_ = false;
     bool closing_ = false;
+    bool updatingCaptureFormat_ = false;
 };
 } // namespace livehime

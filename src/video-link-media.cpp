@@ -101,7 +101,8 @@ struct VideoLinkMedia::Impl {
     QString error;
     QImage remote;
     QImage pending;
-    std::function<void(QImage)> sink;
+    quint64 pendingRevision = 0;
+    std::function<void(CapturedFrame)> sink;
     std::thread worker;
     QPointer<QObject> previewReceiver;
     std::function<void(QImage)> previewReady;
@@ -133,7 +134,7 @@ struct VideoLinkMedia::Impl {
             wake.wait(lock, [this] { return !running || !pending.isNull(); });
             if (!running)
                 return;
-            QImage frame = std::move(pending);
+            CapturedFrame frame{std::move(pending), pendingRevision};
             auto callback = sink;
             lock.unlock();
             try {
@@ -299,8 +300,10 @@ struct VideoLinkMedia::Impl {
                 captureOk = !frame.isNull();
                 {
                     std::lock_guard lock(mutex);
-                    if (running && revision == cropRevision && captureOk)
+                    if (running && revision == cropRevision && captureOk) {
                         pending = std::move(frame); // one frame, never a growing queue
+                        pendingRevision = revision;
+                    }
                 }
                 wake.notify_one();
             } else {
@@ -378,6 +381,7 @@ bool VideoLinkMedia::setCaptureFormat(QSize maximumSize, int framesPerSecond)
         return false;
     }
     std::lock_guard lock(d->mutex);
+    if (d->maximumCaptureSize == maximumSize && d->captureFps == framesPerSecond) return true;
     d->maximumCaptureSize = maximumSize;
     d->captureFps = framesPerSecond;
     ++d->cropRevision;
@@ -386,6 +390,14 @@ bool VideoLinkMedia::setCaptureFormat(QSize maximumSize, int framesPerSecond)
 }
 
 bool VideoLinkMedia::start(QRectF normalizedCrop, std::function<void(QImage)> sendCropped)
+{
+    if (!sendCropped) return startRevisioned(normalizedCrop, {});
+    return startRevisioned(normalizedCrop, [sendCropped = std::move(sendCropped)](CapturedFrame frame) {
+        sendCropped(std::move(frame.image));
+    });
+}
+
+bool VideoLinkMedia::startRevisioned(QRectF normalizedCrop, std::function<void(CapturedFrame)> sendCropped)
 {
     stop();
     if (!validCrop(normalizedCrop) || !sendCropped) {
@@ -438,6 +450,7 @@ bool VideoLinkMedia::start(QRectF normalizedCrop, std::function<void(QImage)> se
 void VideoLinkMedia::setCrop(QRectF normalizedCrop)
 {
     std::lock_guard lock(d->mutex);
+    if (d->crop == normalizedCrop) return;
     d->crop = normalizedCrop; // invalid input suspends capture; never falls back to full Program
     ++d->cropRevision;
     d->pending = {};
@@ -500,6 +513,7 @@ void VideoLinkMedia::stop()
     {
         std::lock_guard lock(d->mutex);
         d->running = false;
+        ++d->cropRevision;
         d->pending = {};
         d->previewReady = {};
         d->previewReceiver = nullptr;
@@ -528,6 +542,12 @@ QString VideoLinkMedia::lastError() const
 {
     std::lock_guard lock(d->mutex);
     return d->error;
+}
+
+quint64 VideoLinkMedia::captureRevision() const
+{
+    std::lock_guard lock(d->mutex);
+    return d->cropRevision;
 }
 
 } // namespace livehime
