@@ -67,6 +67,18 @@ int main()
     check(events[3].kind == ListenerEventKind::FirstRemoteVideo && events[3].uid == 0,
           "UID-free decode callback never claims a verified peer frame");
     check(listener.takeEvents().empty(), "main thread drains once");
+    check(listener.audioAllowed(), "published expected peer audio admitted independently of video");
+    const auto audioEpoch = listener.audioEpoch();
+    v->userVideoMute(o, 8, true, 1);
+    check(listener.audioAllowed() && listener.audioEpoch() == audioEpoch, "camera mute does not mute peer audio");
+    v->userAudioMute(o, 8, true, 2);
+    check(!listener.audioAllowed() && listener.audioEpoch() != audioEpoch, "audio mute synchronously revokes copied PCM before worker polling");
+    const auto mutedEpoch = listener.audioEpoch();
+    v->userAudioMute(o, 8, false, 0);
+    check(listener.audioAllowed() && listener.audioEpoch() != mutedEpoch, "unmute changes epoch so pre-mute queued PCM cannot return");
+    const auto mutedEvents = listener.takeEvents();
+    check(mutedEvents.size() == 3 && mutedEvents[1].kind == ListenerEventKind::UserAudioMute && mutedEvents[1].flag,
+          "audio and video mute remain separate ordered copied events");
     listener.stop();
     v->userJoined(o, 8);
     check(listener.revoked() && listener.takeEvents().empty(), "stop flushes and disables queued callbacks");
@@ -87,6 +99,7 @@ int main()
     audioOnly[1] = 1;
     table(mediaChanges)->userPublished(object(mediaChanges), 8, audioOnly.data());
     table(mediaChanges)->userUnpublished(object(mediaChanges), 8);
+    check(!mediaChanges.audioAllowed(), "unpublish synchronously stops audio");
     table(mediaChanges)->userVideoMute(object(mediaChanges), 8, true, 1);
     audioOnly[0] = 1;
     table(mediaChanges)->userPublished(object(mediaChanges), 8, audioOnly.data());

@@ -8,6 +8,7 @@ import sys
 import queue
 import threading
 import time
+import base64
 
 host, runtime, obs = map(pathlib.Path, sys.argv[1:4])
 if str(runtime) == "." or not runtime.exists():
@@ -44,6 +45,9 @@ for width, height in ((1280, 720), (720, 1280)):
     probe = next(event for event in events if event.get("event") == "module-probe")
     assert all(probe["stages"][key] for key in ("sdk_initialized", "native_source_created", "private_input_scope", "native_source_frame_readback", "bitrate_configured"))
     assert probe["stages"]["native_media_callback_frames"] > 0
+    assert probe["stages"]["private_audio_clock"] and probe["stages"]["official_audio_output_active"]
+    assert probe["stages"]["official_audio_callback_frames"] > 0
+    assert probe["stages"]["audio_output_registration"] in ("native-registration", "host-sized-official-callback-adapter")
     assert (probe["stages"]["width"], probe["stages"]["height"]) == (width, height)
     assert probe["stages"]["source_frame_origin"] == "offline-obs-i420-source-input"
     assert not probe["stages"]["join_attempted"] and not probe["stages"]["native_media_verified"]
@@ -100,6 +104,47 @@ def command(op, **fields):
 try:
     offline_ready = until(lambda item: item[0] == 1 and item[1].get("event") == "offline-ready")
     assert offline_ready[1]["sdk_initialized"] and offline_ready[1]["join_attempted"] is False
+    def microphone_probe():
+        command("probe-microphone")
+        result = until(lambda item: item[0] == 1 and item[1].get("event") == "probe-microphone")[1]
+        assert result["private_clock"] and result["official_output_active"]
+        return base64.b64decode(result["pcm"])
+    marker = struct.pack("<6h", 0, 32767, -32768, 1000, -2000, 12345) * 160
+    def microphone(enabled):
+        command("set-microphone", enabled=enabled)
+        write(3, struct.pack(">Q", 0) + marker)
+    for _ in range(30):
+        time.sleep(.02)
+        if microphone_probe():
+            break
+    else:
+        raise AssertionError("official raw audio callback never started")
+    microphone(False); time.sleep(.08)
+    assert not any(microphone_probe()), "disabled microphone published non-silence"
+    microphone(True); time.sleep(.08)
+    assert marker in microphone_probe(), "mic PCM not preserved through private raw-output stream"
+    microphone(False); time.sleep(.08)
+    assert not any(microphone_probe()), "microphone disable retained stale speech"
+    # Invoke the actual pinned native source callback with synthetic borrowed
+    # PCM. Its UID/index checks and OBS resampling/capture callback are real;
+    # this never represents a network decode or joins a channel.
+    remote_pcm = struct.pack("<h", 12000) * 960
+    def remote(uid="2", expected=960, **fields):
+        command("probe-remote-audio", uid=uid, pcm=base64.b64encode(remote_pcm).decode(), **fields)
+        result = until(lambda item: item[0] == 1 and item[1].get("event") == "probe-remote-audio")[1]
+        assert result["injected"] and result["accepted_samples"] == expected, result
+        if expected:
+            _, payload = until(lambda item: item[0] == 3)
+            assert struct.unpack(">Q", payload[:8])[0] == 2 and payload[8:] == remote_pcm
+    remote()
+    remote(uid="3", expected=0)
+    remote(index=1, expected=0)
+    remote(video_muted=True)
+    remote(audio_muted=True, expected=0)
+    remote(audio_muted=False)
+    # Remote PCM cannot feed back into the private microphone output.
+    time.sleep(.05)
+    assert not any(microphone_probe()), "remote peer audio leaked into microphone publication"
     def check_crop(output_size, crop_size, left_color, right_color, letterbox=False):
         width, height = output_size
         source_width, source_height = crop_size
@@ -110,7 +155,12 @@ try:
         ingress = until(lambda item: item[0] == 1 and item[1].get("event") == "native-input")
         assert (ingress[1]["width"], ingress[1]["height"]) == output_size, ingress
         for attempt in range(20):
+            write(2, struct.pack(">II", source_width, source_height) + row * source_height)
             command("probe-frame")
+            reply = until(lambda item: item[0] == 1 and item[1].get("event") in ("probe-frame", "probe-frame-pending"))
+            if reply[1]["event"] == "probe-frame-pending":
+                time.sleep(.03)
+                continue
             kind, frame = until(lambda item: item[0] == 2 or (item[0] == 1 and item[1].get("event") == "probe-frame-pending"))
             if kind == 1:
                 time.sleep(.03)
@@ -141,9 +191,13 @@ try:
                 assert close(pixel(2, 2), left_color) and close(pixel(width - 3, height - 3), right_color), output_size
             # Once the new frame is visible, subsequent readback cannot regress
             # to an earlier size/content without any more submitted input.
+            # The same signed native source accepts audio while keeping this
+            # video frame stable; no separate audio-only fixture hides A/V.
+            remote()
             command("probe-frame")
+            until(lambda item: item[0] == 1 and item[1].get("event") == "probe-frame")
             _, stable = until(lambda item: item[0] == 2)
-            assert stable == frame, "native source regressed after live resize"
+            assert stable == frame, ("native source regressed after live resize", len(stable), len(frame), stable[:20], frame[:20])
             return
         raise AssertionError(("crop never reached actual I420/native OBS source frame path", output_size))
 

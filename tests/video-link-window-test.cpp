@@ -3,6 +3,7 @@
 #include "video-link-friends.hpp"
 #include "video-link-capture-format.hpp"
 #include <QApplication>
+#include <QComboBox>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -123,6 +124,37 @@ int main(int argc, char **argv)
     });
     session.setContext(1, 7, 123, true);
     VideoLinkWindow window(&session, nullptr);
+    auto *microphone = child<QComboBox>(window, "videoLinkMicrophone");
+    int microphoneChanges = 0;
+    QObject::connect(&window, &VideoLinkWindow::microphoneChanged, &window, [&](const QString &) { ++microphoneChanges; });
+    check(window.selectedMicrophoneUuid().isEmpty() && microphone->currentData().toString().isEmpty(),
+          "microphone is disabled until explicitly selected");
+    window.setMicrophoneInputs({{"mic-a", "OBS microphone A"}, {"mic-b", "OBS microphone B"}});
+    check(microphone->count() == 3 && microphone->currentIndex() == 0 && microphoneChanges == 0,
+          "existing input inventory never selects an input automatically");
+    microphone->setCurrentIndex(1);
+    check(window.selectedMicrophoneUuid() == "mic-a" && microphoneChanges == 1,
+          "explicit selection identifies the OBS microphone by UUID");
+    window.setMicrophoneInputs({{"mic-a", "Renamed microphone"}, {"mic-b", "OBS microphone B"}});
+    check(microphone->currentText() == "Renamed microphone" && microphoneChanges == 1,
+          "renaming retains the selected UUID without replacing capture");
+    window.setMicrophoneInputs({{"mic-b", "OBS microphone B"}});
+    check(window.selectedMicrophoneUuid() == "mic-a" && microphone->currentData().toString() == "mic-a" &&
+          microphone->currentText().contains(QStringLiteral("未发送")) && microphoneChanges == 1,
+          "removal preserves unavailable UUID and never falls back to another input");
+    check(!(microphone->model()->flags(microphone->model()->index(microphone->currentIndex(), 0)) & Qt::ItemIsEnabled),
+          "removed microphone is an unavailable placeholder rather than a selectable input");
+    microphone->setCurrentIndex(1);
+    check(window.selectedMicrophoneUuid() == "mic-b" && microphoneChanges == 2,
+          "explicit switch selects another existing microphone");
+    microphone->setCurrentIndex(0);
+    check(window.selectedMicrophoneUuid().isEmpty() && microphoneChanges == 3,
+          "explicit unset disables microphone sending");
+    window.setSelectedMicrophoneUuid("stored-missing");
+    window.setMicrophoneInputs({{"mic-c", "New microphone"}});
+    check(window.selectedMicrophoneUuid() == "stored-missing" && microphoneChanges == 3,
+          "restored unavailable UUID never adopts a newly added microphone");
+    window.setSelectedMicrophoneUuid({});
     QList<Callback<QJsonObject>> friendReads;
     VideoLinkFriends friends([&](const QString &, Callback<QJsonObject> done) { friendReads.append(std::move(done)); });
     friends.setContext(1, 7, 123, true);
@@ -326,6 +358,12 @@ int main(int argc, char **argv)
     calls.takeFirst().done(roster);
     session.setMediaState(VideoLinkSession::MediaState::Joined);
     check(session.phase() == VideoLinkSession::Phase::Connected && leave->isVisibleTo(&window), "call is connected");
+    window.setMicrophoneInputs({{"connected-a", "Connected mic A"}, {"connected-b", "Connected mic B"}});
+    microphone->setCurrentIndex(1);
+    microphone->setCurrentIndex(2);
+    microphone->setCurrentIndex(0);
+    check(window.selectedMicrophoneUuid().isEmpty() && session.phase() == VideoLinkSession::Phase::Connected &&
+          microphone->isEnabled(), "microphone may switch and unset while connected without interrupting reception");
     check(!invite->isVisibleTo(&window) && !uid->isVisibleTo(&window) && !accept->isVisibleTo(&window) &&
               !child<QLabel>(window, "videoLinkInvitation")->isVisibleTo(&window),
           "invite form and stale invitation copy are hidden during a call");

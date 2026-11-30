@@ -8,6 +8,7 @@ namespace livehime::rtcwire {
 constexpr quint32 MaxPacket = 32 * 1024 * 1024;
 constexpr quint8 Json = 1;
 constexpr quint8 Video = 2;
+constexpr quint8 Audio = 3;
 inline void append32(QByteArray &bytes, quint32 value)
 {
     const auto encoded = qToBigEndian(value);

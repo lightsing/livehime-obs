@@ -4,6 +4,8 @@
 #include <QTimer>
 #include <QJsonObject>
 #include <QSize>
+#include <QVector>
+#include <QPair>
 #include <memory>
 #include "video-link-capture-format.hpp"
 
@@ -17,6 +19,7 @@ class VideoLinkSession;
 class VideoLinkWindow;
 class VideoLinkRtc;
 class VideoLinkMedia;
+class VideoLinkAudio;
 class VideoLinkRuntimeAcquisition;
 class VideoLinkFriends;
 class VideoLinkHost final : public QObject {
@@ -35,6 +38,8 @@ private:
     void updateCaptureFormat();
     bool friendReadAllowed() const;
     void updateFriendContext();
+    void refreshMicrophones();
+    void updateMicrophone();
     QPointer<LiveController> controller_;
     QPointer<RoomRealtime> realtime_;
     QPointer<ErrorReports> reports_;
@@ -44,8 +49,14 @@ private:
     QPointer<VideoLinkWindow> window_;
     QPointer<VideoLinkRtc> rtc_;
     std::unique_ptr<VideoLinkMedia> media_;
+    std::unique_ptr<VideoLinkAudio> audio_;
     struct Frames;
     std::shared_ptr<Frames> frames_;
+    struct AudioFrames;
+    std::shared_ptr<AudioFrames> audioFrames_;
+    QString microphoneUuid_, activeMicrophoneUuid_;
+    QVector<QPair<QString, QString>> microphoneInputs_;
+    QTimer microphoneInventory_;
     quint64 run_ = 0;
     QTimer health_;
     VideoLinkRuntimeAcquisition *acquisition_ = nullptr;

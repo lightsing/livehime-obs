@@ -5,6 +5,7 @@
 #include "video-link-capture-format.hpp"
 
 #include <QFocusEvent>
+#include <QComboBox>
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QLabel>
@@ -19,6 +20,7 @@
 #include <QShowEvent>
 #include <QStringList>
 #include <QSignalBlocker>
+#include <QStandardItemModel>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
@@ -445,9 +447,10 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
         "#00aeec; border-color: #00aeec; color: white; }"
         "QPushButton#videoLinkCropConfirm:disabled, QPushButton#videoLinkInvite:disabled, "
         "QPushButton#videoLinkAccept:disabled { background: #33434b; border-color: #33434b; color: #7c8990; }"
-        "QLineEdit { min-height: 32px; padding: 0 10px; background: #17191b; border: 1px solid #50545a; border-radius: "
+        "QLineEdit, QComboBox { min-height: 32px; padding: 0 10px; background: #17191b; border: 1px solid #50545a; border-radius: "
         "4px; color: #f1f2f3; }"
         "QLineEdit:focus { border-color: #00aeec; }"
+        "QComboBox QAbstractItemView { background: #17191b; color: #f1f2f3; selection-background-color: #174b5e; }"
         "QListWidget { background: #17191b; color: #e6e8eb; border: 1px solid #50545a; border-radius: 4px; }"
         "QListWidget::item { padding: 10px; } QListWidget::item:selected { background: #174b5e; }"
         "QListWidget::item:disabled { color: #8a8f97; }"));
@@ -521,6 +524,26 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
     cropActions->addWidget(cropCancel_);
     cropActions->addWidget(cropConfirm_);
     layout->addLayout(cropActions);
+
+    auto *microphoneRow = new QHBoxLayout;
+    auto *microphoneLabel = new QLabel(QStringLiteral("连线麦克风"), this);
+    microphoneLabel->setTextFormat(Qt::PlainText);
+    microphone_ = new QComboBox(this);
+    microphone_->setObjectName(QStringLiteral("videoLinkMicrophone"));
+    microphone_->setAccessibleName(QStringLiteral("连线麦克风"));
+    microphone_->setToolTip(QStringLiteral("选择 OBS 中已有的麦克风输入；未选择时不发送麦克风声音"));
+    microphoneLabel->setBuddy(microphone_);
+    microphoneRow->addWidget(microphoneLabel);
+    microphoneRow->addWidget(microphone_, 1);
+    layout->addLayout(microphoneRow);
+    updateMicrophoneInputs();
+    connect(microphone_, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (index < 0) return;
+        const auto uuid = microphone_->itemData(index).toString();
+        if (microphoneUuid_ == uuid) return;
+        microphoneUuid_ = uuid;
+        emit microphoneChanged(uuid);
+    });
 
     auto *inviteRow = new QHBoxLayout;
     auto *uidLabel = uidLabel_ = new QLabel(QStringLiteral("对方 UID"), this);
@@ -690,6 +713,35 @@ QSize VideoLinkWindow::programSize() const
     return canvas_->sourceSize();
 }
 
+void VideoLinkWindow::setMicrophoneInputs(const QVector<QPair<QString, QString>> &inputs)
+{
+    if (microphoneInputs_ == inputs) return;
+    microphoneInputs_ = inputs;
+    updateMicrophoneInputs();
+}
+void VideoLinkWindow::setSelectedMicrophoneUuid(const QString &uuid)
+{
+    microphoneUuid_ = uuid;
+    updateMicrophoneInputs();
+}
+QString VideoLinkWindow::selectedMicrophoneUuid() const { return microphoneUuid_; }
+void VideoLinkWindow::updateMicrophoneInputs()
+{
+    const QSignalBlocker blocked(microphone_);
+    microphone_->clear();
+    microphone_->addItem(QStringLiteral("不发送麦克风"), QString{});
+    for (const auto &input : microphoneInputs_) {
+        if (!input.first.isEmpty()) microphone_->addItem(input.second, input.first);
+    }
+    auto selected = microphone_->findData(microphoneUuid_);
+    if (selected < 0) {
+        microphone_->addItem(QStringLiteral("已移除的麦克风（未发送）"), microphoneUuid_);
+        selected = microphone_->count() - 1;
+        if (auto *model = qobject_cast<QStandardItemModel *>(microphone_->model()))
+            if (auto *item = model->item(selected)) item->setFlags(Qt::NoItemFlags);
+    }
+    microphone_->setCurrentIndex(selected);
+}
 void VideoLinkWindow::setFriendsModel(VideoLinkFriends *friends)
 {
     if (friends_) disconnect(friends_, nullptr, this, nullptr);

@@ -127,7 +127,7 @@ CommandResult NativeCommands::join(const std::string &trace)
     impl_->joined = result.succeeded();
     return result;
 }
-CommandResult NativeCommands::publishVideo(int width, int height, const std::string &trace)
+CommandResult NativeCommands::publishVideo(int width, int height, const std::string &trace, bool audio)
 {
     std::lock_guard serial(impl_->operation);
     if (!impl_->joined || width < 64 || height < 64 || width > 1920 || height > 1920 || width % 4 || height % 2 ||
@@ -135,24 +135,28 @@ CommandResult NativeCommands::publishVideo(int width, int height, const std::str
     // Official single-track PubArg construction: bililive 40c67d..40c722,
     // GetColivePubArg 3e4f80. Resolution belongs to media initialization.
     Pub pub;
+    pub.bytes[0] = audio ? 1 : 0; // GetColivePubArg 3e4fc4..3e4fc8, track-mask bit 0.
     pub.bytes[1] = 1; put<uint64_t>(pub, 4, 1);
-    pub.bytes[0x10] = pub.bytes[0x11] = 1; // have_video; no audio at byte 0
+    pub.bytes[0x10] = pub.bytes[0x11] = 1; // have_video; independent have_audio at byte 0
     for (const size_t base : {size_t(0x20), size_t(0x40), size_t(0x60)}) {
         pub.bytes[base] = 1; put<double>(pub, base + 8, 1.0);
         put<int64_t>(pub, base + 16, 1); put<int64_t>(pub, base + 24, 1);
     }
     return impl_->invoke([&](Callback **callback) { impl_->controller->vtable->publish(impl_->controller, &pub, callback, trace.c_str()); });
 }
-CommandResult NativeCommands::subscribeVideo(uint64_t expectedUid, const std::string &trace)
+CommandResult NativeCommands::subscribeVideo(uint64_t expectedUid, const std::string &trace, bool audio, bool video)
 {
     std::lock_guard serial(impl_->operation);
     if (!impl_->joined || !expectedUid || expectedUid == impl_->uid || trace.find('\0') != std::string::npos) return {};
     // Official manual SetSub builder/logs: bililive 3e2217..3e234f.
     // The logged muted booleans are inverted by XOR at 3e22af/3e22b3
-    // before +10/+11 are stored. Subscribe and enable video; disable audio.
+    // before +10/+11 are stored. Video/audio subscription and enable flags
+    // occupy separate bytes; camera mute must preserve the audio pair.
     // Both native layer selectors default to -1.
     Sub sub{expectedUid};
-    sub.bytes[0] = sub.bytes[2] = 1;
+    sub.bytes[0] = video ? 1 : 0; sub.bytes[1] = audio ? 1 : 0;
+    sub.bytes[2] = video ? 1 : 0;
+    sub.bytes[3] = audio ? 1 : 0;
     const int32_t allLayers = -1;
     std::memcpy(sub.bytes.data() + 4, &allLayers, sizeof(allLayers));
     std::memcpy(sub.bytes.data() + 8, &allLayers, sizeof(allLayers));

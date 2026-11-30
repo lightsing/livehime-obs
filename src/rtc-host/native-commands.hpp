@@ -80,8 +80,8 @@ public:
     CommandResult connect(uint64_t uid, const std::string &channel, const std::string &joinToken,
                           const std::string &trace, uint32_t type, uint32_t reportType);
     CommandResult join(const std::string &trace);
-    CommandResult publishVideo(int width, int height, const std::string &trace);
-    CommandResult subscribeVideo(uint64_t expectedUid, const std::string &trace);
+    CommandResult publishVideo(int width, int height, const std::string &trace, bool audio = false);
+    CommandResult subscribeVideo(uint64_t expectedUid, const std::string &trace, bool audio = false, bool video = true);
     // Native LeaveChannel queues a request and has no completion callback.
     // It is valid during cancellation, before releasing the controller owner.
     void leave(const std::string &trace);

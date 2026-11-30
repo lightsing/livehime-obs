@@ -6,11 +6,14 @@
 #include <QSize>
 #include <QPointer>
 #include <QString>
+#include <QVector>
+#include <QPair>
 
 class QLabel;
 class QLineEdit;
 class QPushButton;
 class QListWidget;
+class QComboBox;
 
 namespace livehime {
 class VideoLinkSession;
@@ -27,6 +30,11 @@ public:
     QRectF selectedCrop() const;
     QSize programSize() const;
     void setFriendsModel(VideoLinkFriends *friends);
+    // Inventory contains existing OBS microphone inputs, identified by UUID.
+    // Missing selections stay unavailable; another input is never substituted.
+    void setMicrophoneInputs(const QVector<QPair<QString, QString>> &inputs);
+    void setSelectedMicrophoneUuid(const QString &uuid);
+    QString selectedMicrophoneUuid() const;
 
     void setTransportStatus(bool available, const QString &reason);
     void setRuntimeDetails(const QString &text);
@@ -42,6 +50,7 @@ public:
 signals:
     void runtimeSetupRequested();
     void cropChanged(QRectF crop);
+    void microphoneChanged(const QString &uuid);
     // Emitted when the window opens and on explicit refresh; stop supplying
     // frames while the window is hidden.
     void previewRequested();
@@ -56,6 +65,7 @@ private:
     void clearSelection();
     void onCropEdited();
     void updateFriendsView();
+    void updateMicrophoneInputs();
     bool uidValid(qint64 *uid = nullptr) const;
 
     VideoLinkSession *session_;
@@ -63,6 +73,9 @@ private:
     QLabel *phase_, *message_, *peer_, *invitation_, *transport_, *selection_, *hint_;
     QLabel *uidLabel_;
     QLineEdit *uid_;
+    QComboBox *microphone_;
+    QVector<QPair<QString, QString>> microphoneInputs_;
+    QString microphoneUuid_;
     QPushButton *runtime_;
     QPushButton *refresh_, *full_, *clear_, *invite_, *accept_, *reject_, *cancel_, *leave_, *close_;
     QPushButton *cropConfirm_, *cropCancel_;

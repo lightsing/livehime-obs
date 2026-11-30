@@ -52,6 +52,7 @@ enum class ListenerEventKind {
     UserPublished,
     UserUnpublished,
     UserVideoMute,
+    UserAudioMute,
     Overflow
 };
 struct ListenerEvent {
@@ -88,6 +89,8 @@ public:
     // unconfigured peers keep the per-frame gate revoked.
     bool configurePeers(uint64_t localUid, uint64_t expectedUid);
     bool revoked() const;
+    bool audioAllowed() const;
+    uint64_t audioEpoch() const;
     void cloneForFactory(Shared &consumedTemporary) const;
     std::vector<ListenerEvent> takeEvents();
     void stop();

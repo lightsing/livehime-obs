@@ -1,5 +1,6 @@
 #include "frontend.hpp"
 #include "wire.hpp"
+#include "audio-wire.hpp"
 #include "peer-state.hpp"
 #include "runtime-manifest.hpp"
 #include "video-spec.hpp"
@@ -7,6 +8,8 @@
 #include "native-video.hpp"
 #include "native-commands.hpp"
 #include "native-listener.hpp"
+#include "native-audio-probe.hpp"
+#include "native-audio.hpp"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -31,6 +34,8 @@
 #include <thread>
 #include <vector>
 #include <cstring>
+#include <algorithm>
+#include <cmath>
 
 using namespace livehime;
 namespace {
@@ -39,6 +44,103 @@ std::atomic_bool stopping = false;
 std::atomic_bool publishing = false;
 std::atomic_bool feedRevoked = false;
 std::atomic_bool nativeSdkInitialized = false;
+// This clock has no OBS mix, device, scene or remote source as an input.
+// Only ordered UID-zero PCM from the owning process can populate its queue.
+audio_t *microphoneAudio = nullptr;
+std::mutex audioMutex;
+QByteArray microphonePcm;
+bool microphoneEnabled = false;
+const nativecolive::NativeListener *microphoneListener = nullptr; // audioMutex protects lifetime and reads
+std::atomic_bool audioProbeActive = false;
+std::atomic_bool remoteVideoAllowed = false, remoteAudioAllowed = false;
+std::atomic<uint64_t> remoteAudioEpoch = 0;
+std::atomic<uint64_t> remoteCapturedSamples = 0;
+QByteArray probeMicrophonePcm;
+uint64_t probeMicrophoneFrames = 0;
+struct RemoteAudioState {
+    uint64_t uid = 0;
+    const nativecolive::NativeListener *listener = nullptr;
+    std::atomic_bool active = true;
+};
+struct RemoteAudioPacket { uint64_t uid, epoch, queuedAt; QByteArray pcm; const RemoteAudioState *owner; };
+std::deque<RemoteAudioPacket> remoteAudioPackets;
+bool microphoneInput(void *, uint64_t start, uint64_t, uint64_t *timestamp, uint32_t mixers, audio_output_data *output)
+{
+    std::lock_guard lock(audioMutex);
+    const bool sessionAllowed = !feedRevoked && !stopping && (publishing || audioProbeActive) &&
+        (!microphoneListener || !microphoneListener->revoked());
+    const bool allow = sessionAllowed && microphoneEnabled;
+    const auto frames = allow ? std::min<qsizetype>(microphonePcm.size() / 2, AUDIO_OUTPUT_FRAMES) : 0;
+    for (size_t mix = 0; mix < MAX_AUDIO_MIXES; ++mix) {
+        if (!(mixers & (1u << mix))) continue;
+        for (qsizetype index = 0; index < frames; ++index) {
+            int16_t sample; std::memcpy(&sample, microphonePcm.constData() + index * 2, 2);
+            output[mix].data[0][index] = static_cast<float>(sample) / 32768.0f;
+        }
+        // audio_output_open clears all 1024 frames before this callback.
+    }
+    if (allow) microphonePcm.remove(0, frames * 2); else microphonePcm.clear();
+    *timestamp = start;
+    return sessionAllowed;
+}
+void observeMicrophone(void *, size_t, audio_data *data)
+{
+    if (!audioProbeActive || !data || !data->data[0]) return;
+    std::lock_guard lock(audioMutex);
+    probeMicrophoneFrames += data->frames;
+    // Keep a bounded observation of the exact mono int16 stream connected to
+    // the official raw output. SDK allocation/ownership stays in that module.
+    if (probeMicrophonePcm.size() < 48000)
+        probeMicrophonePcm.append(reinterpret_cast<const char *>(data->data[0]), data->frames * 2);
+}
+void observeNativeMicrophone(const audio_data *data)
+{
+    observeMicrophone(nullptr, 0, const_cast<audio_data *>(data));
+}
+bool initializeMicrophoneAudio()
+{
+    audio_output_info info{}; info.name = "Private authorized microphone PCM";
+    info.samples_per_sec = 48000; info.format = AUDIO_FORMAT_FLOAT_PLANAR; info.speakers = SPEAKERS_MONO;
+    info.input_callback = microphoneInput;
+    return audio_output_open(&microphoneAudio, &info) == AUDIO_OUTPUT_SUCCESS;
+}
+bool allowsRemoteAudio(const RemoteAudioState *state)
+{
+    return state && state->active && !feedRevoked && !stopping && remoteAudioAllowed &&
+        (!state->listener || state->listener->audioAllowed());
+}
+uint64_t remoteEpoch(const RemoteAudioState *state)
+{
+    return state->listener ? state->listener->audioEpoch() : remoteAudioEpoch.load();
+}
+void captureRemoteAudio(void *parameter, obs_source_t *, const audio_data *data, bool muted)
+{
+    auto *state = static_cast<RemoteAudioState *>(parameter);
+    if (muted || !allowsRemoteAudio(state) || !data || !data->data[0] || !data->frames || data->frames > 4800) return;
+    const uint64_t epoch = remoteEpoch(state);
+    const size_t channels = audio_output_get_channels(obs_get_audio());
+    if (channels < 1 || channels > 2) return;
+    // OBS capture callbacks supply owned-for-callback float planar samples in
+    // the helper's 48 kHz format. Copy now; never keep SDK/OBS sample pointers.
+    std::lock_guard lock(audioMutex);
+    if (!allowsRemoteAudio(state) || remoteEpoch(state) != epoch) return;
+    remoteCapturedSamples += data->frames;
+    for (uint32_t offset = 0; offset < data->frames; offset += 960) {
+        if (remoteAudioPackets.size() >= 5) { remoteAudioPackets.clear(); return; }
+        const auto frames = std::min<uint32_t>(960, data->frames - offset);
+        QByteArray pcm(frames * 2, Qt::Uninitialized);
+        for (uint32_t index = 0; index < frames; ++index) {
+            float value = 0;
+            for (size_t channel = 0; channel < channels; ++channel) {
+                if (!data->data[channel]) return;
+                value += reinterpret_cast<const float *>(data->data[channel])[offset + index] / static_cast<float>(channels);
+            }
+            const int sample = std::isfinite(value) ? std::clamp(static_cast<int>(std::lrint(std::clamp(value, -1.0f, 1.0f) * 32768.0f)), -32768, 32767) : 0;
+            const int16_t encoded = static_cast<int16_t>(sample); std::memcpy(pcm.data() + index * 2, &encoded, 2);
+        }
+        remoteAudioPackets.push_back({state->uid, epoch, os_gettime_ns(), std::move(pcm), state});
+    }
+}
 // Only the helper UI thread owns mutable media dimensions and conversion.
 QSize publishSize(1280, 720);
 QSize legacyCanvasSize;
@@ -56,6 +158,8 @@ void stopFeed()
 {
     publishing = false;
     feedRevoked = true;
+    remoteAudioAllowed = false; remoteVideoAllowed = false; ++remoteAudioEpoch;
+    { std::lock_guard lock(audioMutex); microphoneEnabled = false; microphonePcm.clear(); remoteAudioPackets.clear(); }
     { std::lock_guard lock(nativeCommandMutex); if (activeNativeCommands) activeNativeCommands->cancel(); }
     QMetaObject::invokeMethod(QCoreApplication::instance(), [] {
         obs_enum_outputs([](void *, obs_output_t *output) {
@@ -130,7 +234,7 @@ void unregisterRequest(void *, calldata_t *cd)
     vendorCallback = {};
     calldata_set_bool(cd, "success", true);
 }
-bool acceptPeer(const QString &event, const QString &uid, bool hasVideo = false)
+bool acceptPeer(const QString &event, const QString &uid, bool hasVideo = false, bool hasAudio = false)
 {
     std::lock_guard lock(membershipMutex);
     if (expectedUid.isEmpty() || uid == localUid) return true;
@@ -141,7 +245,10 @@ bool acceptPeer(const QString &event, const QString &uid, bool hasVideo = false)
         return false;
     }
     if (event == "OnUserJoined" || event == "OnUserPub") queueWork({{"op", "peer-present"}});
-    if (event == "OnUserPub") queueWork({{"op", hasVideo ? "peer-video" : "peer-video-off"}});
+    if (event == "OnUserPub") {
+        remoteVideoAllowed = hasVideo; remoteAudioAllowed = hasAudio; ++remoteAudioEpoch;
+        queueWork({{"op", "peer-tracks"}, {"video", hasVideo}, {"audio", hasAudio}});
+    }
     return true;
 }
 void vendorEvent(void *, calldata_t *cd)
@@ -152,7 +259,7 @@ void vendorEvent(void *, calldata_t *cd)
     const QString event = QString::fromUtf8(name ? name : "");
     if (event == "OnUserJoined" || event == "OnUserPub" || event == "OnUserLeave") {
         const QString uid = object.value("uid").toString();
-        acceptPeer(event, uid, object.value("has_video").toBool());
+        acceptPeer(event, uid, object.value("has_video").toBool(), object.value("has_audio").toBool());
     } else if (event == "OnConnectionState" && object.value("ConnectionState").toInt() == 4) {
         // The official 5.15 OBS frontend ends video calls on this state.
         stopFeed(); fail(QStringLiteral("平台 RTC 连接已断开")); queueWork({{"op", "stop"}});
@@ -234,8 +341,9 @@ void inputFrame(const QByteArray &bytes)
     frame.timestamp = os_gettime_ns();
     frame.full_range = true;
     obs_source_output_video(inputSource, &frame);
+    if (audioProbeActive) send({{"event", "legacy-input"}, {"width", canvas.width()}, {"height", canvas.height()}});
 }
-struct Remote { QString uid; obs_source_t *source = nullptr; };
+struct Remote { QString uid; obs_source_t *source = nullptr; std::unique_ptr<RemoteAudioState> audio; };
 std::vector<Remote> remotes;
 QImage renderSource(obs_source_t *source)
 {
@@ -273,9 +381,22 @@ QImage renderSource(obs_source_t *source)
         obs_leave_graphics();
         return copied ? frame : QImage{};
 }
+void flushRemoteAudioPackets()
+{
+    if (stopping || feedRevoked) return;
+    std::deque<RemoteAudioPacket> audio;
+    { std::lock_guard lock(audioMutex); audio.swap(remoteAudioPackets); }
+    // Owners are created/removed on this same UI thread. SDK callbacks only
+    // change atomic gates; stdout never blocks their sample-copy mutex.
+    for (const auto &packet : audio)
+        if (allowsRemoteAudio(packet.owner) && packet.epoch == remoteEpoch(packet.owner) && os_gettime_ns() - packet.queuedAt <= 100000000)
+            writePacket(rtcwire::audioPacket(packet.uid, packet.pcm));
+}
 void captureRemotes()
 {
-    if (stopping) return;
+    flushRemoteAudioPackets();
+    if (stopping || feedRevoked) return;
+    if (!remoteVideoAllowed) return;
     for (const auto &remote : remotes) {
         const QImage frame = renderSource(remote.source);
         if (frame.isNull()) continue;
@@ -318,6 +439,52 @@ bool pinPrivateInput()
     }, &state);
     return state.count > 0 && state.valid;
 }
+// 5.15 creates and starts its raw output during SetPub (5e20/80a0), using
+// obs_get_audio. That isolated helper mix is silent: input is video-only,
+// remote mixers are zero, no device is registered. Before admitting any mic
+// PCM, stop/rebind/restart only raw capture. Signed 105e0/10670 call only OBS
+// begin/end_data_capture, never channel/session operations. Wait until the
+// asynchronous OBS disconnect finishes before changing its clock pointer.
+bool pinPrivateAudio(bool requireOutput = true)
+{
+    struct State { bool valid = true; int count = 0; } state;
+    obs_enum_outputs([](void *parameter, obs_output_t *output) {
+        auto &state = *static_cast<State *>(parameter);
+        if (std::strcmp(obs_output_get_id(output), "bilirtc_output") != 0) return true;
+        ++state.count;
+        if (obs_output_audio(output) != microphoneAudio) {
+            const bool active = obs_output_active(output);
+            if (active) {
+                obs_output_force_stop(output);
+                for (int attempts = 0; obs_output_active(output) && attempts < 1000; ++attempts) QThread::msleep(1);
+                if (obs_output_active(output)) { state.valid = false; return true; }
+            }
+            obs_output_set_media(output, obs_output_video(output), microphoneAudio);
+            if (active && !obs_output_start(output)) state.valid = false;
+        }
+        state.valid = state.valid && obs_output_audio(output) == microphoneAudio;
+        return true;
+    }, &state);
+    return state.valid && (!requireOutput || state.count > 0);
+}
+obs_output_t *startNativeAudioOutput()
+{
+    auto *settings = obs_data_create();
+    obs_data_set_int(settings, "audio_channels", 1); obs_data_set_int(settings, "audio_samplerate", 48000);
+    auto *output = obs_output_create("rtc_sp_colive_output", "Private microphone raw SDK input", settings, nullptr);
+    obs_data_release(settings);
+    if (output) {
+        obs_output_set_media(output, nullptr, microphoneAudio);
+        if (obs_output_audio(output) == microphoneAudio && obs_output_start(output)) return output;
+        obs_output_release(output);
+    }
+    return nullptr;
+}
+void stopAudioOutput(obs_output_t *&output)
+{
+    if (!output) return;
+    obs_output_force_stop(output); obs_output_release(output); output = nullptr;
+}
 
 struct Probe {
     obs_source_t *source = nullptr;
@@ -326,6 +493,7 @@ struct Probe {
     obs_output_t *output = nullptr;
     bool scope = false;
     bool outputStarted = false;
+    bool audioRebound = false;
     QSize markerSize;
 };
 Probe startProbe()
@@ -349,8 +517,11 @@ Probe startProbe()
     probe.output = obs_output_create("bilirtc_output", "Private offline capture probe", settings, nullptr);
     obs_data_release(settings);
     if (probe.output && probe.video) {
+        // Reproduce the vendor's actual create/set_media/start order, then
+        // exercise the identical production enumeration/rebind operation.
         obs_output_set_media(probe.output, probe.video, obs_get_audio());
         probe.outputStarted = obs_output_start(probe.output);
+        probe.audioRebound = probe.outputStarted && pinPrivateAudio();
     }
     return probe;
 }
@@ -370,7 +541,7 @@ QJsonObject finishProbe(Probe &probe)
     if (probe.view) { obs_view_remove(probe.view); obs_view_destroy(probe.view); }
     obs_source_release(probe.source);
     return {{"scope", probe.scope}, {"pixels", pixels}, {"full_frame", filled}, {"width", image.width()}, {"height", image.height()},
-        {"raw_output_started", probe.outputStarted}, {"raw_output_active", active}, {"frames", static_cast<qint64>(frames)}};
+        {"raw_output_started", probe.outputStarted}, {"raw_output_active", active}, {"private_audio_rebound", probe.audioRebound}, {"frames", static_cast<qint64>(frames)}};
 }
 
 std::mutex workMutex;
@@ -421,8 +592,24 @@ void readInput(QCoreApplication *app)
                     inputFrame(frame);
                 }, Qt::QueuedConnection);
             }
+        } else if (type == rtcwire::Audio) {
+            quint64 uid = 0; QByteArray pcm;
+            if (!rtcwire::decodeAudio(bytes, uid, pcm) || uid != 0) { stopFeed(); fail(QStringLiteral("Invalid microphone audio packet")); break; }
+            std::lock_guard lock(audioMutex);
+            if (!feedRevoked && !stopping && (publishing || audioProbeActive) && microphoneEnabled) {
+                // 100 ms maximum. A backlog represents stale speech, so drop
+                // the old queue before accepting the newest bounded packet.
+                if (microphonePcm.size() + pcm.size() > 9600) microphonePcm.clear();
+                microphonePcm.append(pcm);
+            }
         } else if (type == rtcwire::Json) {
             auto object = QJsonDocument::fromJson(bytes).object();
+            if (object.value("op").toString() == "set-microphone") {
+                std::lock_guard lock(audioMutex);
+                microphonePcm.clear();
+                microphoneEnabled = !feedRevoked && !stopping && object.value("enabled").toBool();
+                continue;
+            }
             if (object.value("op").toString() == "set-publish-size") {
                 const QSize nextSize(object.value("width").toInt(), object.value("height").toInt());
                 if (!rtcspec::validPublishSize(nextSize)) { stopFeed(); fail(QStringLiteral("Invalid RTC video dimensions")); queueWork({{"op", "stop"}}); break; }
@@ -443,7 +630,7 @@ void uiTask(obs_task_t task, void *parameter, bool wait)
     if (QThread::currentThread() == app->thread()) task(parameter);
     else QMetaObject::invokeMethod(app, [=] { task(parameter); }, wait ? Qt::BlockingQueuedConnection : Qt::QueuedConnection);
 }
-void addRemote(const QString &uid, const char *sourceId = "bilirtc_source")
+void addRemote(const QString &uid, const char *sourceId = "bilirtc_source", const nativecolive::NativeListener *listener = nullptr)
 {
     if (uid.isEmpty() || remotes.size() >= 8) return;
     for (const auto &entry : remotes) if (entry.uid == uid) return;
@@ -454,20 +641,29 @@ void addRemote(const QString &uid, const char *sourceId = "bilirtc_source")
     obs_data_set_int(settings, "uid", numericUid);
     obs_data_set_int(settings, "video_index", 0);
     obs_data_set_int(settings, "audio_index", 0);
-    obs_data_set_bool(settings, "video_only", true);
+    obs_data_set_bool(settings, "video_only", false);
     auto *source = obs_source_create_private(sourceId, "Private remote RTC video", settings);
     if (source) obs_source_update(source, settings);
     obs_data_release(settings);
     if (source) {
+        auto audio = std::make_unique<RemoteAudioState>(); audio->uid = static_cast<uint64_t>(numericUid); audio->listener = listener;
+        // Remote PCM is copied through the source callback only, and cannot
+        // enter the isolated microphone clock, monitoring or an OBS mix.
+        obs_source_set_audio_mixers(source, 0); obs_source_set_monitoring_type(source, OBS_MONITORING_TYPE_NONE);
+        obs_source_set_async_decoupled(source, true);
+        obs_source_add_audio_capture_callback(source, captureRemoteAudio, audio.get());
         obs_source_inc_showing(source); obs_source_inc_active(source);
-        remotes.push_back({uid, source});
+        remotes.push_back({uid, source, std::move(audio)});
     }
 }
 void clearRemotes()
 {
     for (const auto &remote : remotes) {
+        remote.audio->active = false;
+        obs_source_remove_audio_capture_callback(remote.source, captureRemoteAudio, remote.audio.get());
         obs_source_dec_active(remote.source); obs_source_dec_showing(remote.source); obs_source_release(remote.source);
     }
+    { std::lock_guard lock(audioMutex); remoteAudioPackets.clear(); }
     remotes.clear();
 }
 bool registeredType(bool (*enumerate)(size_t, const char **), const char *wanted)
@@ -554,7 +750,7 @@ void captureNativeFrame(const QImage &canvas)
         obs_source_output_video(capture->probeSource, &frame);
     }
 }
-void inspectNativeInput(QCoreApplication *app, obs_source_t *source)
+void inspectNativeInput(QCoreApplication *app, obs_source_t *source, HMODULE module, nativecolive::NativeListener *listener, obs_output_t *audioOutput)
 {
     while (!stopping) {
         QJsonObject command;
@@ -565,6 +761,7 @@ void inspectNativeInput(QCoreApplication *app, obs_source_t *source)
             QMetaObject::invokeMethod(app, [source] {
                 const QImage frame = renderSource(source);
                 if (!frame.isNull()) {
+                    send({{"event", "probe-frame"}});
                     QByteArray payload; rtcwire::append32(payload, 1); payload.append('2');
                     rtcwire::append32(payload, static_cast<quint32>(frame.width())); rtcwire::append32(payload, static_cast<quint32>(frame.height()));
                     payload.append(reinterpret_cast<const char *>(frame.constBits()), frame.sizeInBytes()); writePacket(rtcwire::packet(rtcwire::Video, payload));
@@ -572,6 +769,28 @@ void inspectNativeInput(QCoreApplication *app, obs_source_t *source)
             }, Qt::BlockingQueuedConnection);
         } else if (operation == "probe-peer") {
             send({{"event", "probe-peer"}, {"accepted", acceptPeer("OnUserJoined", command.value("uid").toString())}});
+        } else if (operation == "probe-microphone") {
+            std::lock_guard lock(audioMutex);
+            send({{"event", "probe-microphone"}, {"pcm", QString::fromLatin1(probeMicrophonePcm.toBase64())},
+                {"frames", static_cast<qint64>(probeMicrophoneFrames)}, {"private_clock", obs_output_audio(audioOutput) == microphoneAudio},
+                {"official_output_active", obs_output_active(audioOutput)}});
+            probeMicrophonePcm.clear();
+        } else if (operation == "probe-remote-audio") {
+            QMetaObject::invokeMethod(app, [=] {
+                const QByteArray pcm = QByteArray::fromBase64(command.value("pcm").toString().toLatin1());
+                auto *object = static_cast<nativecolive::ListenerObject *>(listener->owner().object);
+                auto *table = *reinterpret_cast<nativecolive::ListenerVtable **>(object);
+                if (command.contains("audio_muted")) table->userAudioMute(object, 2, command.value("audio_muted").toBool(), 0);
+                if (command.contains("video_muted")) table->userVideoMute(object, 2, command.value("video_muted").toBool(), 0);
+                const auto before = remoteCapturedSamples.load();
+                bool uidOk = false; const auto uid = command.value("uid").toString().toULongLong(&uidOk);
+                std::array<int16_t, 960> aligned{};
+                const bool valid = rtcwire::validAudioPcm(pcm) && uidOk;
+                if (valid) std::memcpy(aligned.data(), pcm.constData(), pcm.size());
+                const bool injected = valid && nativecolive::injectAudioProbe(module, source, uid, command.value("index").toInt(), aligned.data(), pcm.size() / 2);
+                send({{"event", "probe-remote-audio"}, {"injected", injected}, {"accepted_samples", static_cast<qint64>(remoteCapturedSamples.load() - before)}});
+                flushRemoteAudioPackets();
+            }, Qt::BlockingQueuedConnection);
         } else if (operation != "peer-present") { fail(QStringLiteral("离线媒体自检不接受入会命令")); break; }
     }
     stopping = true;
@@ -593,15 +812,16 @@ void nativeWorker(QCoreApplication *app, HMODULE module)
     nativecolive::Shared service, media;
     std::unique_ptr<nativecolive::NativeCommands> commands;
     NativePublishCapture capture;
+    obs_output_t *audioOutput = nullptr;
     RtcPeerState peer;
     bool initialized = false, connectAttempted = false, advertisedVideo = false;
+    bool advertisedAudio = false, peerAudio = false, tracksDirty = false;
     uint64_t peerUid = 0;
     int subscribeAttempts = 0;
     auto nextSubscribe = std::chrono::steady_clock::time_point{};
     const std::string trace = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
     auto clearRemoteVideo = [&] {
-        peer.hasVideo = false; peer.subscribed = false; subscribeAttempts = 0; nextSubscribe = {};
-        QMetaObject::invokeMethod(app, [] { clearRemotes(); }, Qt::BlockingQueuedConnection);
+        peer.hasVideo = false; remoteVideoAllowed = false; tracksDirty = true; subscribeAttempts = 0; nextSubscribe = {};
         send({{"event", "peer-video-off"}, {"uid", expectedUid}});
     };
     auto advance = [&] {
@@ -609,22 +829,25 @@ void nativeWorker(QCoreApplication *app, HMODULE module)
         if (peer.needsPublish()) {
             QSize size;
             QMetaObject::invokeMethod(app, [&] { size = publishSize; }, Qt::BlockingQueuedConnection);
-            if (!commands->publishVideo(size.width(), size.height(), trace).succeeded()) {
+            if (!commands->publishVideo(size.width(), size.height(), trace, true).succeeded()) {
                 fail(QStringLiteral("平台 RTC 视频发布失败")); return false;
             }
             if (feedRevoked || listener.revoked()) return false;
+            QMetaObject::invokeMethod(app, [&] { audioOutput = startNativeAudioOutput(); }, Qt::BlockingQueuedConnection);
+            if (!audioOutput) { fail(QStringLiteral("RTC 麦克风音频输入初始化失败")); return false; }
             peer.published = true; publishing = true;
             send({{"event", "connected"}});
         }
-        if (peer.needsSubscribe() && std::chrono::steady_clock::now() >= nextSubscribe) {
-            if (!commands->subscribeVideo(peerUid, trace).succeeded()) {
+        if (peer.joined && tracksDirty && std::chrono::steady_clock::now() >= nextSubscribe) {
+            if (!commands->subscribeVideo(peerUid, trace, peerAudio, peer.hasVideo).succeeded()) {
                 nextSubscribe = std::chrono::steady_clock::now() + std::chrono::seconds(1);
                 if (++subscribeAttempts >= 10) { fail(QStringLiteral("平台 RTC 视频订阅失败")); return false; }
             } else {
                 if (feedRevoked || listener.revoked()) return false;
-                peer.subscribed = true; subscribeAttempts = 0;
+                tracksDirty = false; peer.subscribed = peer.hasVideo; subscribeAttempts = 0;
+                remoteVideoAllowed = peer.hasVideo; remoteAudioAllowed = peerAudio;
                 const QString uid = expectedUid;
-                QMetaObject::invokeMethod(app, [uid] { addRemote(uid, "rtc_colive_source"); }, Qt::BlockingQueuedConnection);
+                QMetaObject::invokeMethod(app, [uid, &listener] { addRemote(uid, "rtc_colive_source", &listener); }, Qt::BlockingQueuedConnection);
             }
         }
         return true;
@@ -638,11 +861,16 @@ void nativeWorker(QCoreApplication *app, HMODULE module)
                 case nativecolive::ListenerEventKind::UserJoined: peer.present = true; break;
                 case nativecolive::ListenerEventKind::UserPublished:
                     peer.present = true; advertisedVideo = event.hasVideo(); peer.hasVideo = advertisedVideo;
+                    advertisedAudio = event.hasAudio(); peerAudio = advertisedAudio && listener.audioAllowed(); tracksDirty = true;
                     if (!peer.hasVideo) clearRemoteVideo();
                     break;
-                case nativecolive::ListenerEventKind::UserUnpublished: advertisedVideo = false; clearRemoteVideo(); break;
+                case nativecolive::ListenerEventKind::UserUnpublished:
+                    advertisedVideo = advertisedAudio = peerAudio = false; remoteAudioAllowed = false; clearRemoteVideo(); break;
                 case nativecolive::ListenerEventKind::UserVideoMute:
-                    if (event.flag) clearRemoteVideo(); else peer.hasVideo = advertisedVideo;
+                    if (event.flag) clearRemoteVideo(); else { peer.hasVideo = advertisedVideo; tracksDirty = true; }
+                    break;
+                case nativecolive::ListenerEventKind::UserAudioMute:
+                    peerAudio = advertisedAudio && !event.flag; remoteAudioAllowed = false; tracksDirty = true;
                     break;
                 default: break; // terminal callbacks revoke the per-frame gate synchronously.
                 }
@@ -678,7 +906,10 @@ void nativeWorker(QCoreApplication *app, HMODULE module)
         { std::lock_guard lock(nativeCommandMutex); activeNativeCommands = commands.get(); }
         if (feedRevoked || listener.revoked()) break;
         capture.media = media.object; capture.listener = &listener;
-        QMetaObject::invokeMethod(app, [&] { startNativeCapture(capture); }, Qt::BlockingQueuedConnection);
+        QMetaObject::invokeMethod(app, [&] {
+            { std::lock_guard lock(audioMutex); microphoneListener = &listener; }
+            startNativeCapture(capture);
+        }, Qt::BlockingQueuedConnection);
         connectAttempted = true;
         const auto connectResult = commands->connect(uid, channel, token, trace, nativecolive::VideoConnectType, nativecolive::VideoReportType);
         if (!connectResult.succeeded()) { fail(QStringLiteral("平台 RTC 连接失败")); break; }
@@ -686,7 +917,8 @@ void nativeWorker(QCoreApplication *app, HMODULE module)
         peer.joined = true;
     }
     stopFeed(); listener.stop();
-    QMetaObject::invokeMethod(app, [&] { stopNativeCapture(capture); clearRemotes(); }, Qt::BlockingQueuedConnection);
+    { std::lock_guard lock(audioMutex); microphoneListener = nullptr; }
+    QMetaObject::invokeMethod(app, [&] { stopAudioOutput(audioOutput); stopNativeCapture(capture); clearRemotes(); }, Qt::BlockingQueuedConnection);
     if (commands && connectAttempted) commands->leave(trace);
     { std::lock_guard lock(nativeCommandMutex); activeNativeCommands = nullptr; }
     commands.reset(); media.reset(); service.reset();
@@ -698,26 +930,33 @@ void worker(QCoreApplication *app, bool selfTest, bool ipcTest)
     bool initialized = false;
     bool joined = false;
     RtcPeerState peer;
+    bool peerAudio = false, tracksDirty = false;
     int subscribeAttempts = 0;
     Probe offlineProbe;
     auto advance = [&] {
         if (feedRevoked) return false;
+        if (peer.published) {
+            bool scope = false;
+            QMetaObject::invokeMethod(app, [&] { scope = pinPrivateInput() && pinPrivateAudio(); }, Qt::BlockingQueuedConnection);
+            if (!scope) { fail(QStringLiteral("RTC 独立媒体输入已失效")); return false; }
+        }
         if (peer.needsPublish()) {
-            const auto response = api("SetPub", {{"video_track_count", 1}, {"audio_track_count", 0}, {"video_muted", false}, {"audio_muted", true}});
+            const auto response = api("SetPub", {{"video_track_count", 1}, {"audio_track_count", 1}, {"video_muted", false}, {"audio_muted", false}});
             if (!succeeded(response)) { fail(QStringLiteral("平台 RTC 视频发布失败")); return false; }
             if (feedRevoked) { stopFeed(); return false; }
             bool scope = false;
-            QMetaObject::invokeMethod(app, [&scope] { scope = pinPrivateInput(); }, Qt::BlockingQueuedConnection);
+            QMetaObject::invokeMethod(app, [&scope] { scope = pinPrivateInput() && pinPrivateAudio(); }, Qt::BlockingQueuedConnection);
             if (!scope) { fail(QStringLiteral("无法确认独立裁剪画面，RTC 视频已停止")); return false; }
             publishing = true; peer.published = true;
             send({{"event", "connected"}});
         }
-        if (peer.needsSubscribe()) {
-            const auto response = api("SetSub", {{"uid", expectedUid}, {"sub_video", true}, {"sub_audio", false}, {"video_layer_index", 0}});
+        if (peer.joined && tracksDirty) {
+            const auto response = api("SetSub", {{"uid", expectedUid}, {"sub_video", peer.hasVideo}, {"sub_audio", peerAudio}, {"video_layer_index", 0}});
             if (!succeeded(response)) {
                 if (++subscribeAttempts >= 10) { fail(QStringLiteral("平台 RTC 视频订阅失败")); return false; }
             } else {
-                peer.subscribed = true; subscribeAttempts = 0;
+                peer.subscribed = peer.hasVideo; tracksDirty = false; subscribeAttempts = 0;
+                remoteVideoAllowed = peer.hasVideo; remoteAudioAllowed = peerAudio;
                 const QString uid = expectedUid;
                 QMetaObject::invokeMethod(app, [uid] { addRemote(uid); }, Qt::BlockingQueuedConnection);
             }
@@ -733,10 +972,12 @@ void worker(QCoreApplication *app, bool selfTest, bool ipcTest)
             Probe probe;
             QJsonObject probeResult;
             if (initialized) {
+                audioProbeActive = true;
                 QMetaObject::invokeMethod(app, [&probe] { probe = startProbe(); }, Qt::BlockingQueuedConnection);
                 QThread::msleep(250);
                 if (ipcTest) {
                     offlineProbe = probe;
+                    audioProbeActive = true;
                     { std::lock_guard lock(membershipMutex); localUid = "1"; expectedUid = "2"; }
                 } else QMetaObject::invokeMethod(app, [&] { probeResult = finishProbe(probe); }, Qt::BlockingQueuedConnection);
             }
@@ -755,28 +996,60 @@ void worker(QCoreApplication *app, bool selfTest, bool ipcTest)
                 send({{"event", "probe-peer"}, {"accepted", accepted}});
             } else if (operation == "probe-frame") {
                 QMetaObject::invokeMethod(app, [&] {
+                    const QImage input = renderSource(inputSource);
                     const QImage frame = renderSource(offlineProbe.source);
                     if (!frame.isNull()) {
+                        send({{"event", "probe-frame"}, {"input_pixel", input.isNull() ? "null" : input.pixelColor(input.width() / 4, input.height() / 2).name()}});
                         QByteArray payload; rtcwire::append32(payload, 1); payload.append('2');
                         rtcwire::append32(payload, static_cast<quint32>(frame.width())); rtcwire::append32(payload, static_cast<quint32>(frame.height()));
                         payload.append(reinterpret_cast<const char *>(frame.constBits()), frame.sizeInBytes());
                         writePacket(rtcwire::packet(rtcwire::Video, payload));
                     }
                 }, Qt::BlockingQueuedConnection);
-            } else if (operation != "peer-present" && operation != "peer-video" && operation != "peer-video-off") { fail(QStringLiteral("离线媒体自检不接受入会命令")); break; }
+            } else if (operation == "probe-microphone") {
+                std::lock_guard lock(audioMutex);
+                send({{"event", "probe-microphone"}, {"pcm", QString::fromLatin1(probeMicrophonePcm.toBase64())},
+                    {"frames", static_cast<qint64>(probeMicrophoneFrames)}, {"private_clock", obs_output_audio(offlineProbe.output) == microphoneAudio},
+                    {"official_output_active", obs_output_active(offlineProbe.output)}});
+                probeMicrophonePcm.clear();
+            } else if (operation == "probe-remote-audio") {
+                QMetaObject::invokeMethod(app, [command] {
+                    remoteAudioAllowed = true;
+                    addRemote("2");
+                    if (remotes.empty()) { fail(QStringLiteral("离线远端音频源创建失败")); return; }
+                    auto *source = remotes.front().source;
+                    if (command.contains("audio_muted")) { ++remoteAudioEpoch; obs_source_set_muted(source, command.value("audio_muted").toBool()); }
+                    if (command.contains("video_muted")) remoteVideoAllowed = !command.value("video_muted").toBool();
+                    const auto pcm = QByteArray::fromBase64(command.value("pcm").toString().toLatin1());
+                    bool uidOk = false; const auto uid = command.value("uid").toString().toULongLong(&uidOk);
+                    std::array<int16_t, 960> aligned{};
+                    const bool valid = rtcwire::validAudioPcm(pcm) && uidOk;
+                    if (valid) std::memcpy(aligned.data(), pcm.constData(), pcm.size());
+                    const auto before = remoteCapturedSamples.load();
+                    const bool injected = valid && nativecolive::injectAudioProbe(GetModuleHandleW(L"obs-bilirtc.dll"), source, uid,
+                        command.value("index").toInt(), aligned.data(), pcm.size() / 2, true);
+                    send({{"event", "probe-remote-audio"}, {"injected", injected}, {"accepted_samples", static_cast<qint64>(remoteCapturedSamples.load() - before)}});
+                    flushRemoteAudioPackets();
+                }, Qt::BlockingQueuedConnection);
+            } else if (operation != "peer-present" && operation != "peer-video" && operation != "peer-video-off" && operation != "peer-tracks") { fail(QStringLiteral("离线媒体自检不接受入会命令")); break; }
             continue;
         }
         if (operation == "heartbeat") { if (initialized) api("Heartbeat"); if (!advance()) break; continue; }
         if (operation == "peer-present" || operation == "peer-video") {
             peer.present = true;
-            if (operation == "peer-video") peer.hasVideo = true;
+            if (operation == "peer-video") { peer.hasVideo = true; tracksDirty = true; }
             if (!advance()) break;
             continue;
         }
         if (operation == "peer-video-off") {
-            peer.hasVideo = false; peer.subscribed = false; subscribeAttempts = 0;
-            QMetaObject::invokeMethod(app, [] { clearRemotes(); }, Qt::BlockingQueuedConnection);
+            peer.hasVideo = false; peer.subscribed = false; remoteVideoAllowed = false; subscribeAttempts = 0; tracksDirty = true;
             send({{"event", "peer-video-off"}, {"uid", expectedUid}});
+            continue;
+        }
+        if (operation == "peer-tracks") {
+            peer.present = true; peer.hasVideo = command.value("video").toBool(); peerAudio = command.value("audio").toBool(); tracksDirty = true;
+            if (!peer.hasVideo) send({{"event", "peer-video-off"}, {"uid", expectedUid}});
+            if (!advance()) break;
             continue;
         }
         if (operation == "start") {
@@ -786,10 +1059,13 @@ void worker(QCoreApplication *app, bool selfTest, bool ipcTest)
             const auto peerUid = join.value("expected_peer_uid").toString();
             if (uid.isEmpty() || token.isEmpty() || peerUid.isEmpty() || uid == peerUid) { fail(QStringLiteral("RTC JOIN 缺少平台凭据或指定对端")); break; }
             { std::lock_guard lock(membershipMutex); localUid = uid; expectedUid = peerUid; }
-            feedRevoked = false;
+            if (feedRevoked) break;
             auto response = api("Initialize", {{"uid", uid}});
             if (!succeeded(response)) { fail("官方 RTC 初始化失败"); break; }
             initialized = true;
+            bool audioScope = false;
+            QMetaObject::invokeMethod(app, [&] { audioScope = pinPrivateAudio(false); }, Qt::BlockingQueuedConnection);
+            if (!audioScope) { fail(QStringLiteral("无法确认独立麦克风音频输入")); break; }
             // Official 6.24 and 8.15 OBS clients build Connect(role: 0, token).
             response = api("Connect", {{"role", 0}, {"token", token}});
             if (!succeeded(response)) { fail("平台 RTC 连接失败"); break; }
@@ -805,6 +1081,7 @@ void worker(QCoreApplication *app, bool selfTest, bool ipcTest)
     if (offlineProbe.source) QMetaObject::invokeMethod(app, [&] {
         send({{"event", "offline-media"}, {"media", finishProbe(offlineProbe)}});
     }, Qt::BlockingQueuedConnection);
+    stopFeed();
     if (joined) api("LeaveChannel");
     if (initialized) api("Destroy");
     stopping = true;
@@ -855,6 +1132,12 @@ int main(int argc, char **argv)
     obs_add_data_path(dataPath.constData());
     obs_audio_info audio{}; audio.samples_per_sec = 48000; audio.speakers = SPEAKERS_STEREO;
     obs_reset_audio(&audio);
+    if (!initializeMicrophoneAudio()) { fail(QStringLiteral("无法启动独立麦克风音频时钟")); obs_shutdown(); return 3; }
+    struct MicrophoneClockOwner { ~MicrophoneClockOwner() { audio_output_close(microphoneAudio); microphoneAudio = nullptr; } } microphoneClockOwner;
+    if ((selfTest || nativeProbe) && !currentRuntime) {
+        audio_convert_info conversion{}; conversion.samples_per_sec = 48000; conversion.speakers = SPEAKERS_MONO; conversion.format = AUDIO_FORMAT_16BIT;
+        audio_output_connect(microphoneAudio, 0, &conversion, observeMicrophone, nullptr);
+    }
     const auto graphics = QDir::toNativeSeparators(obsRoot + "/bin/64bit/libobs-d3d11.dll").toUtf8();
     obs_video_info video{};
     video.graphics_module = graphics.constData(); video.fps_num = 30; video.fps_den = 1;
@@ -883,6 +1166,9 @@ int main(int argc, char **argv)
     if (obs_open_module(&module, modulePath.constData(), moduleData.constData()) != MODULE_SUCCESS || !obs_init_module(module)) {
         fail("无法加载配套的官方 RTC OBS 模块"); obs_shutdown(); FreeLibrary(engine); if (curl) FreeLibrary(curl); return 6;
     }
+    if (currentRuntime && !nativecolive::registerAudioOutput(GetModuleHandleW(QDir::toNativeSeparators(description.modulePath).toStdWString().c_str()), observeNativeMicrophone)) {
+        fail(QStringLiteral("官方 RTC 音频输出注册失败")); obs_shutdown(); FreeLibrary(engine); if (curl) FreeLibrary(curl); return 6;
+    }
     inputSource = obs_source_create_private("livehime_private_rtc_input", "Private cropped input", nullptr);
     inputScene = obs_scene_create_private("Private RTC input scene");
     obs_scene_add(inputScene, inputSource);
@@ -893,11 +1179,14 @@ int main(int argc, char **argv)
     inputFrame(initialData);
     if (moduleProbe) {
         auto result = probeCurrentModule();
+        result["audio_output_registration"] = nativecolive::audioOutputAdapted ? "host-sized-official-callback-adapter" : "native-registration";
         nativecolive::NativeListener nativeListener;
         nativecolive::Shared nativeService;
         nativecolive::Shared nativeMedia;
         bool nativeReady = false;
         obs_source_t *nativeSource = nullptr;
+        obs_output_t *nativeAudioOutput = nullptr;
+        RemoteAudioState probeAudio; probeAudio.uid = 2; probeAudio.listener = &nativeListener;
         if (nativeProbe) {
             const auto moduleHandle = GetModuleHandleW(QDir::toNativeSeparators(description.modulePath).toStdWString().c_str());
             nativecolive::Shared listenerArgument;
@@ -906,12 +1195,25 @@ int main(int argc, char **argv)
             result["sdk_initialized"] = nativeReady;
             send({{"event", "native-initialized"}, {"sdk_initialized", nativeReady}});
             if (nativeReady) {
-                auto *settings = obs_data_create(); obs_data_set_int(settings, "uid", 2); obs_data_set_bool(settings, "video_only", true);
+                auto *settings = obs_data_create(); obs_data_set_int(settings, "uid", 2); obs_data_set_bool(settings, "video_only", false);
                 obs_data_set_int(settings, "video_index", 0); obs_data_set_int(settings, "audio_index", 0);
                 nativeSource = obs_source_create_private("rtc_colive_source", "Native offline source input", settings);
                 if (nativeSource) obs_source_update(nativeSource, settings);
                 obs_data_release(settings);
                 result["native_source_created"] = nativeSource != nullptr;
+                if (nativeSource) {
+                    obs_source_set_audio_mixers(nativeSource, 0);
+                    obs_source_add_audio_capture_callback(nativeSource, captureRemoteAudio, &probeAudio);
+                    auto *object = static_cast<nativecolive::ListenerObject *>(nativeListener.owner().object);
+                    auto *table = *reinterpret_cast<nativecolive::ListenerVtable **>(object);
+                    std::array<uint8_t, 24> publication{}; publication[0] = publication[1] = 1;
+                    table->userPublished(object, 2, publication.data());
+                    remoteAudioAllowed = true; remoteVideoAllowed = true; audioProbeActive = true;
+                    { std::lock_guard lock(audioMutex); microphoneListener = &nativeListener; }
+                    nativeAudioOutput = startNativeAudioOutput();
+                    result["private_audio_clock"] = nativeAudioOutput && obs_output_audio(nativeAudioOutput) == microphoneAudio;
+                    result["official_audio_output_active"] = nativeAudioOutput && obs_output_active(nativeAudioOutput);
+                }
                 if (nativeSource && nativecolive::getMedia(moduleHandle, nativeMedia) && nativecolive::configureBitrate(nativeMedia.object)) {
                     result["bitrate_configured"] = true;
                     QImage marker(publishSize, QImage::Format_ARGB32); marker.fill(Qt::red);
@@ -927,11 +1229,11 @@ int main(int argc, char **argv)
                     // native source on every tick. A lone injected frame can
                     // otherwise expire before the final readback.
                     QTimer probeRender;
-                    QObject::connect(&probeRender, &QTimer::timeout, &app, [nativeSource] { renderSource(nativeSource); });
+                    QObject::connect(&probeRender, &QTimer::timeout, &app, [nativeSource] { renderSource(nativeSource); captureRemotes(); });
                     probeRender.start(10);
                     if (nativeIpcProbe) {
                         { std::lock_guard lock(membershipMutex); localUid = "1"; expectedUid = "2"; }
-                        std::thread inspector(inspectNativeInput, &app, nativeSource);
+                        std::thread inspector(inspectNativeInput, &app, nativeSource, moduleHandle, &nativeListener, nativeAudioOutput);
                         std::thread input(readInput, &app);
                         send({{"event", "offline-ready"}, {"sdk_initialized", true}, {"join_attempted", false}});
                         app.exec(); inspector.join(); CancelSynchronousIo(input.native_handle()); input.join();
@@ -949,11 +1251,19 @@ int main(int argc, char **argv)
                 }
             }
         }
+        result["official_audio_callback_frames"] = static_cast<qint64>(nativecolive::audioCallbackFrames.load());
         send({{"event", "module-probe"}, {"package_version", description.packageVersion}, {"sdk_version", description.sdkVersion}, {"stages", result}});
         if (selfTest) send({{"event", "self-test"}, {"backend", "native-colive-8.15"}, {"initialize", QJsonObject{{"status", nativeReady ? 0 : 1}}},
             {"media", QJsonObject{{"scope", result.value("private_input_scope")}, {"pixels", result.value("native_source_frame_readback")},
                 {"native_i420_input", result.value("native_media_callback_frames").toInteger() > 0}, {"bitrate_configured", result.value("bitrate_configured")},
                 {"capture_frames", result.value("native_media_callback_frames")}}}});
+        stopAudioOutput(nativeAudioOutput);
+        { std::lock_guard lock(audioMutex); microphoneListener = nullptr; }
+        if (nativeSource) {
+            probeAudio.active = false;
+            obs_source_remove_audio_capture_callback(nativeSource, captureRemoteAudio, &probeAudio);
+        }
+        { std::lock_guard lock(audioMutex); remoteAudioPackets.clear(); }
         obs_source_release(nativeSource);
         obs_enter_graphics(); gs_stagesurface_destroy(stage); gs_texrender_destroy(render); obs_leave_graphics();
         nativeListener.stop(); nativeMedia.reset(); nativeService.reset();

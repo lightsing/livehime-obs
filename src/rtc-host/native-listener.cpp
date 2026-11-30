@@ -12,6 +12,8 @@ struct ListenerObject {
     std::atomic<bool> overflow = false;
     std::atomic<bool> revoked = true;
     std::atomic<uint64_t> localUid = 0, expectedUid = 0;
+    std::atomic<bool> audioPublished = false, audioMuted = true;
+    std::atomic<uint64_t> audioGeneration = 0;
     bool handedOff = false;
     bool configured = false;
 
@@ -93,11 +95,17 @@ void published(ListenerObject *s, uint64_t uid, const void *publication)
     s->observeUid(uid);
     ListenerEvent event{ListenerEventKind::UserPublished, uid};
     std::memcpy(event.publication.data(), publication, event.publication.size());
+    if (uid == s->expectedUid.load()) {
+        ++s->audioGeneration;
+        s->audioPublished = event.hasAudio();
+        s->audioMuted = !event.hasAudio();
+    }
     s->post(event);
 }
 void unpublished(ListenerObject *s, uint64_t uid)
 {
     s->observeUid(uid);
+    if (uid == s->expectedUid.load()) { ++s->audioGeneration; s->audioPublished = false; }
     s->post({ListenerEventKind::UserUnpublished, uid});
 }
 void videoMute(ListenerObject *s, uint64_t uid, bool mute, int reason)
@@ -118,15 +126,17 @@ void ignoreLevel(ListenerObject *s, uint64_t uid, int)
 void ignoreStats(ListenerObject *, const char *, int) {}
 void ignoreTrace(ListenerObject *, const char *, const char *, uint64_t, const char *) {}
 void ignoreCallId(ListenerObject *, uint32_t) {}
-void ignoreAudioMute(ListenerObject *s, uint64_t uid, bool, int)
+void audioMute(ListenerObject *s, uint64_t uid, bool mute, int reason)
 {
     s->observeUid(uid);
+    if (uid == s->expectedUid.load()) { ++s->audioGeneration; s->audioMuted = mute; }
+    s->post({ListenerEventKind::UserAudioMute, uid, reason, mute});
 }
 void ignoreConfig(ListenerObject *, void *) {}
 ListenerVtable listenerVtable{
     destroy,   joined,      userJoined,    offline,         offline2,      left,          firstVideo,  lost,
     error,     ignore,      ignorePayload, ignoreSctp,      ignoreLevel,   ignoreStats,   ignoreTrace, ignoreCallId,
-    published, unpublished, videoMute,     ignoreAudioMute, ignorePayload, ignorePayload, ignoreConfig};
+    published, unpublished, videoMute,     audioMute, ignorePayload, ignorePayload, ignoreConfig};
 struct ListenerControl : Control {
     ListenerObject *object = nullptr;
 };
@@ -202,6 +212,15 @@ bool NativeListener::configurePeers(uint64_t localUid, uint64_t expectedUid)
 bool NativeListener::revoked() const
 {
     return static_cast<ListenerObject *>(owner_.object)->revoked.load();
+}
+bool NativeListener::audioAllowed() const
+{
+    const auto *object = static_cast<ListenerObject *>(owner_.object);
+    return !object->revoked.load() && object->audioPublished.load() && !object->audioMuted.load();
+}
+uint64_t NativeListener::audioEpoch() const
+{
+    return static_cast<ListenerObject *>(owner_.object)->audioGeneration.load();
 }
 std::vector<ListenerEvent> NativeListener::takeEvents()
 {

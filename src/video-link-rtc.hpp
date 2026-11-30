@@ -4,6 +4,7 @@
 #include <QJsonObject>
 #include <QObject>
 #include <memory>
+#include <functional>
 
 namespace livehime {
 
@@ -30,6 +31,9 @@ public:
     // Ordered with subsequent frames; does not reconnect an active session.
     void setPublishSize(QSize publishSize);
     void sendVideoFrame(const QImage &croppedFrame);
+    void setMicrophoneEnabled(bool enabled);
+    void setMicrophoneValidator(std::function<bool(quint64)> current);
+    void sendMicrophoneAudio(const QByteArray &pcm, quint64 revision = 0);
     void stop();
     bool active() const;
 
@@ -37,6 +41,7 @@ signals:
     void availabilityChanged();
     void connected();
     void remoteVideoFrame(const QString &uid, const QImage &frame);
+    void remoteAudioFrame(const QString &uid, const QByteArray &pcm);
     void error(const QString &message);
     void disconnected();
 

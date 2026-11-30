@@ -9,6 +9,7 @@
 #include "room-realtime.hpp"
 #include "update-controller.hpp"
 #include "video-link-host.hpp"
+#include "video-link-audio.hpp"
 #include <QAction>
 #include <QCoreApplication>
 #include <QDialogButtonBox>
@@ -119,6 +120,8 @@ void removeRealtimeDocks() {
             obs_frontend_remove_dock(FloatingWindows::dockId(i));
 }
 void frontendReady(obs_frontend_event event, void *) {
+    if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED)
+        livehime::VideoLinkAudio::removeStaleSources();
     if (event == OBS_FRONTEND_EVENT_EXIT) {
         // Remove our persistent listener while this EXIT callback still owns a
         // valid frontend. No frontend API is used after the callback returns.
@@ -162,6 +165,7 @@ bool obs_module_load(void) {
     }
     QCoreApplication::addLibraryPath(QString::fromUtf8(pluginPath));
     bfree(pluginPath);
+    livehime::VideoLinkAudio::registerSource();
     return true;
 }
 

@@ -3,6 +3,7 @@
 #include "live-controller.hpp"
 #include "room-realtime.hpp"
 #include "video-link-media.hpp"
+#include "video-link-audio.hpp"
 #include "video-link-rtc.hpp"
 #include "video-link-session.hpp"
 #include "video-link-friends.hpp"
@@ -15,11 +16,17 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QScopedValueRollback>
+#include <deque>
 
 namespace livehime {
 struct VideoLinkHost::Frames {
     QMutex mutex;
     VideoLinkMedia::CapturedFrame latest;
+    bool active = true, queued = false;
+};
+struct VideoLinkHost::AudioFrames {
+    QMutex mutex;
+    std::deque<VideoLinkAudio::Packet> pending;
     bool active = true, queued = false;
 };
 namespace {
@@ -87,6 +94,8 @@ VideoLinkHost::VideoLinkHost(LiveController *controller, RoomRealtime *realtime,
     connect(&health_, &QTimer::timeout, this, [this] {
         if (media_ && rtc_ && !media_->lastError().isEmpty()) failed(media_->lastError(), true);
     });
+    microphoneInventory_.setInterval(500);
+    connect(&microphoneInventory_, &QTimer::timeout, this, [this] { refreshMicrophones(); });
     sync();
 }
 VideoLinkHost::~VideoLinkHost()
@@ -143,6 +152,21 @@ void VideoLinkHost::ensureWindow()
     window_ = new VideoLinkWindow(session_, parentWindow_);
     window_->setFriendsModel(friends_);
     QSettings preference(QStringLiteral("Livehime OBS"), QStringLiteral("RTC"));
+    if (controller_) {
+        QSettings microphonePreference(QDir(controller_->storageDirectory()).filePath("window-preferences.ini"), QSettings::IniFormat);
+        microphoneUuid_ = microphonePreference.value("videoLink/microphoneSourceUuid").toString();
+    }
+    window_->setSelectedMicrophoneUuid(microphoneUuid_);
+    connect(window_, &VideoLinkWindow::microphoneChanged, this, [this](const QString &uuid) {
+        microphoneUuid_ = uuid;
+        if (controller_) {
+            QSettings settings(QDir(controller_->storageDirectory()).filePath("window-preferences.ini"), QSettings::IniFormat);
+            settings.setValue("videoLink/microphoneSourceUuid", uuid);
+        }
+        updateMicrophone();
+    });
+    refreshMicrophones();
+    microphoneInventory_.start();
     const auto configured = preference.value("runtimeDirectory").toString();
     const auto automaticCache = controller_ ? QDir(controller_->storageDirectory()).filePath("rtc-cache") : QString{};
     manualRuntime_ = !qEnvironmentVariableIsEmpty("LIVEHIME_RTC_RUNTIME_ROOT") ||
@@ -166,6 +190,7 @@ void VideoLinkHost::ensureWindow()
     });
     connect(window_, &VideoLinkWindow::previewRequested, this, [this] {
         if (!window_ || !window_->isVisible() || !realtime_ || !realtime_->classicPkUnlocked()) return;
+        refreshMicrophones();
         if (!media_) media_ = std::make_unique<VideoLinkMedia>();
         const auto epoch = session_->contextVersion();
         const QPointer<VideoLinkWindow> target(window_);
@@ -181,6 +206,30 @@ void VideoLinkHost::ensureWindow()
     });
     sync();
     QTimer::singleShot(0, this, [this] { prepareRuntime(); });
+}
+void VideoLinkHost::refreshMicrophones()
+{
+    if (!window_ || (!window_->isVisible() && !audio_ && microphoneInventory_.isActive())) return;
+    QVector<QPair<QString, QString>> inputs;
+    for (const auto &input : VideoLinkAudio::microphones()) inputs.append({input.uuid, input.label});
+    microphoneInputs_ = inputs;
+    window_->setMicrophoneInputs(inputs);
+    updateMicrophone();
+}
+void VideoLinkHost::updateMicrophone()
+{
+    if (!audio_ || !rtc_) return;
+    QString available;
+    for (const auto &input : microphoneInputs_)
+        if (input.first == microphoneUuid_) { available = input.first; break; }
+    if (available == activeMicrophoneUuid_) return;
+    rtc_->setMicrophoneEnabled(false);
+    if (audioFrames_) { QMutexLocker lock(&audioFrames_->mutex); audioFrames_->pending.clear(); }
+    // The bridge invalidates its revision before switching capture callbacks.
+    // Old queued packets cannot survive either a switch or a removed source.
+    const bool selected = audio_->selectMicrophone(available);
+    activeMicrophoneUuid_ = selected ? available : QString{};
+    rtc_->setMicrophoneEnabled(!activeMicrophoneUuid_.isEmpty());
 }
 void VideoLinkHost::prepareRuntime()
 {
@@ -244,6 +293,10 @@ void VideoLinkHost::stopMedia()
     health_.stop();
     ++run_;
     if (frames_) { QMutexLocker lock(&frames_->mutex); frames_->active = false; frames_->latest = {}; }
+    if (audioFrames_) { QMutexLocker lock(&audioFrames_->mutex); audioFrames_->active = false; audioFrames_->pending.clear(); }
+    if (rtc_) rtc_->setMicrophoneEnabled(false);
+    if (audio_) audio_->stop();
+    audio_.reset(); audioFrames_.reset(); activeMicrophoneUuid_.clear();
     if (media_) media_->stop();
     media_.reset(); frames_.reset(); mediaCaptureSize_ = {};
     if (rtc_) {
@@ -278,6 +331,9 @@ void VideoLinkHost::startMedia(const QJsonObject &grant)
     };
     rtc_ = new VideoLinkRtc(this);
     auto *rtc = rtc_.data();
+    rtc->setMicrophoneValidator([this, run](quint64 revision) {
+        return run == run_ && audio_ && revision == audio_->captureRevision();
+    });
     frames_ = std::make_shared<Frames>();
     const auto frames = frames_;
     connect(rtc, &VideoLinkRtc::connected, this, [this, current, run, frames] {
@@ -307,6 +363,33 @@ void VideoLinkHost::startMedia(const QJsonObject &grant)
                     rtc_->sendVideoFrame(latest.image);
             }, Qt::QueuedConnection);
         })) { failed(media_->lastError(), true); return; }
+        audio_ = std::make_unique<VideoLinkAudio>();
+        audioFrames_ = std::make_shared<AudioFrames>();
+        const auto audioFrames = audioFrames_;
+        // Reception starts even when no microphone has been selected.
+        if (!audio_->start({}, [this, run, audioFrames](VideoLinkAudio::Packet packet) {
+            {
+                QMutexLocker lock(&audioFrames->mutex);
+                if (!audioFrames->active) return;
+                if (audioFrames->pending.size() == 5) audioFrames->pending.pop_front();
+                audioFrames->pending.push_back(std::move(packet));
+                if (audioFrames->queued) return;
+                audioFrames->queued = true;
+            }
+            QMetaObject::invokeMethod(this, [this, run, audioFrames] {
+                std::deque<VideoLinkAudio::Packet> pending;
+                { QMutexLocker lock(&audioFrames->mutex);
+                  audioFrames->queued = false;
+                  if (!audioFrames->active || run != run_) return;
+                  pending.swap(audioFrames->pending); }
+                if (!rtc_ || !audio_ || activeMicrophoneUuid_.isEmpty()) return;
+                const auto revision = audio_->captureRevision();
+                for (const auto &packet : pending)
+                    if (packet.revision == revision) rtc_->sendMicrophoneAudio(packet.pcm, packet.revision);
+            }, Qt::QueuedConnection);
+        })) { failed(audio_->lastError(), true); return; }
+        activeMicrophoneUuid_.clear();
+        updateMicrophone();
         health_.start();
         session_->setMediaState(VideoLinkSession::MediaState::Joined);
     });
@@ -315,6 +398,11 @@ void VideoLinkHost::startMedia(const QJsonObject &grant)
         bool ok = false; const auto peer = uid.toLongLong(&ok);
         if (!ok || peer != peerUid) { failed({}); return; }
         if (media_) media_->setRemoteFrame(frame);
+    });
+    connect(rtc, &VideoLinkRtc::remoteAudioFrame, this, [this, current, peerUid](const QString &uid, const QByteArray &pcm) {
+        if (!current()) return;
+        if (uid != QString::number(peerUid)) { failed({}); return; }
+        if (audio_) audio_->setRemotePcm(pcm);
     });
     connect(rtc, &VideoLinkRtc::error, this, [this, current](const QString &reason) { if (current()) failed(reason); });
     connect(rtc, &VideoLinkRtc::disconnected, this, [this, current] {

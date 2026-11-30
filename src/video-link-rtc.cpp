@@ -1,5 +1,7 @@
 #include "video-link-rtc.hpp"
 #include "rtc-host/wire.hpp"
+#include "rtc-host/audio-wire.hpp"
+#include "rtc-host/audio-queue.hpp"
 #include "rtc-host/runtime-manifest.hpp"
 #include "rtc-host/video-spec.hpp"
 #include <QCoreApplication>
@@ -196,9 +198,15 @@ struct VideoLinkRtc::Impl {
     bool running = false;
     bool connected = false;
     bool stopping = false;
+    bool microphoneEnabled = false;
+    bool drainingAudio = false;
+    QElapsedTimer audioClock;
+    rtcwire::AudioQueue outgoingAudio;
+    std::function<bool(quint64)> microphoneCurrent;
 
     explicit Impl(VideoLinkRtc *parent) : owner(parent)
     {
+        audioClock.start();
         timeout.setSingleShot(true);
         heartbeat.setInterval(1000);
         QObject::connect(&heartbeat, &QTimer::timeout, owner, [this] {
@@ -210,6 +218,7 @@ struct VideoLinkRtc::Impl {
     {
         process = new QProcess(owner);
         trackProcess(process);
+        QObject::connect(process, &QProcess::bytesWritten, owner, [this](qint64) { drainAudio(); });
         QObject::connect(process, &QProcess::readyReadStandardOutput, owner, [this] { read(); });
         QObject::connect(process, &QProcess::readyReadStandardError, owner, [this] { process->readAllStandardError(); });
         QObject::connect(process, &QProcess::errorOccurred, owner, [this](QProcess::ProcessError error) {
@@ -218,7 +227,7 @@ struct VideoLinkRtc::Impl {
         QObject::connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), owner,
                          [this](int code, QProcess::ExitStatus status) {
             const bool wasRunning = running;
-            running = false; connected = false; pendingJoin = {}; timeout.stop(); heartbeat.stop(); input.clear();
+            running = false; connected = false; microphoneEnabled = false; outgoingAudio.clear(); pendingJoin = {}; timeout.stop(); heartbeat.stop(); input.clear();
             if (!stopping && wasRunning) {
                 if (code || status != QProcess::NormalExit) emit owner->error(QStringLiteral("RTC 媒体进程异常退出"));
                 emit owner->disconnected();
@@ -231,12 +240,26 @@ struct VideoLinkRtc::Impl {
         emit owner->error(message);
         owner->stop();
     }
+    void drainAudio()
+    {
+        if (drainingAudio || !running || !connected || !microphoneEnabled || !process) return;
+        drainingAudio = true;
+        // Once a video write drains, audio is queued before another video may
+        // enter the pipe. bytesWritten resumes this loop after each packet.
+        const auto pcm = outgoingAudio.take(audioClock.elapsed(), process->bytesToWrite(), microphoneCurrent);
+        if (!pcm.isEmpty()) process->write(rtcwire::audioPacket(0, pcm));
+        drainingAudio = false;
+    }
     void read()
     {
         input.append(process->readAllStandardOutput());
         while (input.size() >= 4) {
             const quint32 length = rtcwire::read32(input.constData());
             if (!length || length > rtcwire::MaxPacket) { fail(QStringLiteral("RTC 辅助进程返回无效媒体数据")); return; }
+            if (input.size() >= 5 && static_cast<quint8>(input.at(4)) == rtcwire::Audio &&
+                (length < 11 || length > 9 + rtcwire::AudioMaxSamples * 2)) {
+                fail(QStringLiteral("RTC 对端音频数据无效")); return;
+            }
             if (input.size() < 4 + length) return;
             const auto type = static_cast<quint8>(input.at(4));
             const QByteArray payload = input.mid(5, length - 1);
@@ -259,6 +282,12 @@ struct VideoLinkRtc::Impl {
                 } else if (name == "peer-video-off" && event.value("uid").toString() == expectedPeer) {
                     emit owner->remoteVideoFrame(expectedPeer, QImage{});
                 }
+            } else if (type == rtcwire::Audio) {
+                QByteArray pcm;
+                if (!rtcwire::decodePeerAudio(payload, expectedPeer.toULongLong(), pcm)) {
+                    fail(QStringLiteral("RTC 对端音频数据无效")); return;
+                }
+                if (connected) emit owner->remoteAudioFrame(expectedPeer, pcm);
             } else if (type == rtcwire::Video && payload.size() >= 12) {
                 const quint32 uidLength = rtcwire::read32(payload.constData());
                 if (uidLength > 20 || payload.size() < 12 + uidLength) { fail(QStringLiteral("RTC 对端标识无效")); return; }
@@ -373,7 +402,9 @@ void VideoLinkRtc::setPublishSize(QSize publishSize)
 }
 void VideoLinkRtc::sendVideoFrame(const QImage &croppedFrame)
 {
-    if (!impl_->running || !impl_->connected || croppedFrame.isNull() || impl_->process->bytesToWrite() > 4 * 1024 * 1024) return;
+    if (!impl_->running || !impl_->connected || !impl_->process || croppedFrame.isNull()) return;
+    impl_->drainAudio();
+    if (impl_->process->bytesToWrite() || impl_->outgoingAudio.hasPending(impl_->audioClock.elapsed())) return;
     const QImage image = croppedFrame.convertToFormat(QImage::Format_ARGB32);
     if (!rtcspec::validFrameSize(static_cast<quint32>(image.width()), static_cast<quint32>(image.height()))) return;
     QByteArray payload;
@@ -381,10 +412,32 @@ void VideoLinkRtc::sendVideoFrame(const QImage &croppedFrame)
     for (int row = 0; row < image.height(); ++row) payload.append(reinterpret_cast<const char *>(image.constScanLine(row)), image.width() * 4);
     impl_->process->write(rtcwire::packet(rtcwire::Video, payload));
 }
+void VideoLinkRtc::setMicrophoneEnabled(bool enabled)
+{
+    enabled = enabled && impl_->running && impl_->connected;
+    if (impl_->microphoneEnabled == enabled) return;
+    impl_->microphoneEnabled = enabled;
+    impl_->outgoingAudio.clear();
+    if (impl_->ready && impl_->process)
+        impl_->process->write(rtcwire::json({{"op", "set-microphone"}, {"enabled", enabled}}));
+}
+void VideoLinkRtc::setMicrophoneValidator(std::function<bool(quint64)> current)
+{
+    impl_->outgoingAudio.clear();
+    impl_->microphoneCurrent = std::move(current);
+}
+void VideoLinkRtc::sendMicrophoneAudio(const QByteArray &pcm, quint64 revision)
+{
+    if (!impl_->running || !impl_->connected || !impl_->microphoneEnabled || !impl_->process) return;
+    impl_->outgoingAudio.push(pcm, impl_->audioClock.elapsed(), revision);
+    impl_->drainAudio();
+}
 void VideoLinkRtc::stop()
 {
     const bool wasRunning = impl_->running;
-    impl_->stopping = true; impl_->ready = false; impl_->running = false; impl_->connected = false; impl_->pendingJoin = {};
+    impl_->stopping = true; impl_->ready = false; impl_->running = false; impl_->connected = false;
+    impl_->microphoneEnabled = false; impl_->pendingJoin = {};
+    impl_->outgoingAudio.clear();
     impl_->heartbeat.stop(); impl_->timeout.stop();
     auto *process = impl_->process.data();
     impl_->process.clear();
