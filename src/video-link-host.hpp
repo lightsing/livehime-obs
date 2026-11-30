@@ -2,7 +2,10 @@
 #include <QObject>
 #include <QPointer>
 #include <QTimer>
+#include <QJsonObject>
+#include <QSize>
 #include <memory>
+#include "video-link-capture-format.hpp"
 
 class QWidget;
 class QJsonObject;
@@ -14,6 +17,8 @@ class VideoLinkSession;
 class VideoLinkWindow;
 class VideoLinkRtc;
 class VideoLinkMedia;
+class VideoLinkRuntimeAcquisition;
+class VideoLinkFriends;
 class VideoLinkHost final : public QObject {
 public:
     VideoLinkHost(LiveController *, RoomRealtime *, ErrorReports *, QWidget *window, QObject *parent);
@@ -25,11 +30,17 @@ private:
     void stopMedia();
     void startMedia(const QJsonObject &grant);
     void failed(const QString &reason, bool trustedLocal = false);
+    void prepareRuntime();
+    QSize publishSize() const;
+    void updateCaptureFormat();
+    bool friendReadAllowed() const;
+    void updateFriendContext();
     QPointer<LiveController> controller_;
     QPointer<RoomRealtime> realtime_;
     QPointer<ErrorReports> reports_;
     QPointer<QWidget> parentWindow_;
     VideoLinkSession *session_ = nullptr;
+    VideoLinkFriends *friends_ = nullptr;
     QPointer<VideoLinkWindow> window_;
     QPointer<VideoLinkRtc> rtc_;
     std::unique_ptr<VideoLinkMedia> media_;
@@ -37,5 +48,12 @@ private:
     std::shared_ptr<Frames> frames_;
     quint64 run_ = 0;
     QTimer health_;
+    VideoLinkRuntimeAcquisition *acquisition_ = nullptr;
+    QJsonObject streamControl_;
+    VideoLinkCaptureFormat captureFormat_;
+    quint64 captureContext_ = 0;
+    QString runtimeDetails_, pendingRuntime_, pendingRuntimeDetails_;
+    bool manualRuntime_ = false;
+    bool closing_ = false;
 };
 } // namespace livehime

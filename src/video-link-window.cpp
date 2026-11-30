@@ -1,13 +1,14 @@
 #include "video-link-window.hpp"
 
 #include "video-link-session.hpp"
+#include "video-link-friends.hpp"
 
-#include <QFileDialog>
 #include <QFocusEvent>
 #include <QHBoxLayout>
 #include <QHideEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -15,10 +16,13 @@
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
 #include <QShowEvent>
+#include <QStringList>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <numeric>
 
 namespace livehime {
 namespace {
@@ -35,8 +39,7 @@ QLabel *label(QWidget *parent)
 
 bool validCrop(const QRectF &r)
 {
-    return r.isValid() && r.left() >= 0.0 && r.top() >= 0.0 && r.right() <= 1.0 + 1e-9 &&
-           r.bottom() <= 1.0 + 1e-9;
+    return r.isValid() && r.left() >= 0.0 && r.top() >= 0.0 && r.right() <= 1.0 + 1e-9 && r.bottom() <= 1.0 + 1e-9;
 }
 } // namespace
 
@@ -49,66 +52,119 @@ public:
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         setFocusPolicy(Qt::StrongFocus);
         setMouseTracking(true);
-        setAccessibleName(QStringLiteral("连线画面选区"));
-        setToolTip(QStringLiteral("拖动框选；方向键移动 1 像素，Shift 为 10 像素；Ctrl+方向键调整大小；"
-                                  "Ctrl+A 全画面；Delete 清除；Esc 取消拖动"));
-        setCursor(Qt::ArrowCursor);
+        setAccessibleName(QStringLiteral("画面截取位置"));
+        setToolTip(QStringLiteral("拖动调整画面截取位置；拖动边角等比缩放；方向键移动1像素，Shift移动10像素；Ctrl+"
+                                  "方向键等比缩放；Esc取消拖动"));
     }
-
     std::function<void()> edited;
-
-    bool hasImage() const { return !image_.isNull(); }
-    // Only the committed selection; an in-progress drag is never reported.
-    QRectF selection() const { return committed_; }
-
-    // Returns true if the frame shape changed and the selection was discarded.
+    bool hasImage() const
+    {
+        return !image_.isNull();
+    }
+    QRectF selection() const
+    {
+        return committed_;
+    }
+    QSize sourceSize() const
+    {
+        return pixels_;
+    }
+    // Native 8.15 reads OBS base pixels at RVA 0x3e33f0. Invalid RTC resolution
+    // falls back to 1280x720 at 0x3d334e or 720x1280 at 0x3d313c, then centers
+    // the fixed pixel-aspect crop independently of the audience template.
+    QSize ratio() const
+    {
+        return explicitRatio_.isValid() ? explicitRatio_
+                                        : (pixels_.width() > pixels_.height() ? QSize(16, 9) : QSize(9, 16));
+    }
+    QRectF fit(const QRectF &bounds) const
+    {
+        if (!bounds.isValid() || !pixels_.isValid())
+            return {};
+        const QSize r = ratio();
+        const double pixelWidth = bounds.width() * pixels_.width();
+        const double pixelHeight = bounds.height() * pixels_.height();
+        const double scale = std::min(pixelWidth / r.width(), pixelHeight / r.height());
+        const QSizeF size(std::min(bounds.width(), scale * r.width() / pixels_.width()),
+                          std::min(bounds.height(), scale * r.height() / pixels_.height()));
+        return QRectF(QPointF(std::max(bounds.left(), bounds.center().x() - size.width() / 2),
+                              std::max(bounds.top(), bounds.center().y() - size.height() / 2)),
+                      size);
+    }
+    bool setRatio(QSize ratio)
+    {
+        const QSize previous = this->ratio();
+        explicitRatio_ = ratio;
+        const QSize next = this->ratio();
+        if (qint64(previous.width()) * next.height() == qint64(previous.height()) * next.width()) return false;
+        cancelDrag();
+        if (committed_.isValid())
+            committed_ = fit(committed_); // only shrink within prior consent
+        update();
+        return true;
+    }
     bool setImage(const QImage &image)
     {
         bool discarded = false;
         if (!image.isNull()) {
-            error_.clear();
-            const double aspect = static_cast<double>(image.width()) / image.height();
-            if (aspect_ > 0 && std::abs(aspect - aspect_) / aspect_ > 0.01 && !committed_.isNull()) {
-                committed_ = QRectF();
+            bool widthOk = false, heightOk = false;
+            const int width = image.text(QStringLiteral("livehime.program.width")).toInt(&widthOk);
+            const int height = image.text(QStringLiteral("livehime.program.height")).toInt(&heightOk);
+            const QSize next = widthOk && heightOk && width > 0 && height > 0 ? QSize(width, height) : image.size();
+            if (pixels_.isValid() &&
+                std::abs(double(next.width()) / next.height() - double(pixels_.width()) / pixels_.height()) > 0.001) {
+                committed_ = {};
                 discarded = true;
+                cancelDrag();
             }
-            aspect_ = aspect;
-        }
-        if (discarded || image.isNull()) cancelDrag();
+            pixels_ = next;
+            error_.clear();
+        } else
+            cancelDrag();
         image_ = image;
         update();
         return discarded;
     }
-    // Shown in place of the picture; the stale frame is dropped so it cannot be mistaken for a live preview.
     void setError(const QString &error)
     {
         error_ = error;
-        if (!error_.isEmpty()) setImage(QImage());
+        if (!error.isEmpty())
+            setImage({});
         update();
     }
-    // Forget everything tied to the previous room/account without notifying.
     void reset()
     {
         cancelDrag();
-        committed_ = QRectF();
-        image_ = QImage();
+        committed_ = {};
+        image_ = {};
+        pixels_ = {};
+        explicitRatio_ = {};
         error_.clear();
-        aspect_ = 0;
         update();
     }
-    void selectFull() { commit(QRectF(0, 0, 1, 1)); }
+    void setSelection(QRectF selection)
+    {
+        cancelDrag();
+        committed_ = selection;
+        update();
+    }
+    void selectFull()
+    {
+        commit(fit(QRectF(0, 0, 1, 1)));
+    }
     void clear()
     {
         cancelDrag();
-        if (committed_.isNull()) return;
-        committed_ = QRectF();
+        committed_ = {};
         update();
-        notify();
+        if (edited)
+            edited();
     }
     void cancelDrag()
     {
         mode_ = None;
-        draft_ = QRectF();
+        draft_ = {};
+        moved_ = false;
         update();
     }
 
@@ -117,159 +173,158 @@ protected:
     {
         QPainter p(this);
         p.setRenderHint(QPainter::SmoothPixmapTransform);
-        p.fillRect(rect(), QColor(24, 26, 31));
+        p.fillRect(rect(), QColor("#17191b"));
         if (image_.isNull()) {
-            p.setPen(QColor(220, 222, 228));
+            p.setPen(QColor("#a2a7ae"));
             p.drawText(rect().adjusted(24, 24, -24, -24), Qt::AlignCenter | Qt::TextWordWrap,
-                       (error_.isEmpty() ? QStringLiteral("暂无节目画面预览") : error_) +
-                           QStringLiteral("\n请点击“刷新预览”重试"));
+                       error_.isEmpty() ? QStringLiteral("节目画面载入中…") : error_);
             return;
         }
         const QRectF frame = frameRect();
         p.drawImage(frame, image_);
-        p.setPen(QPen(QColor(255, 255, 255, 60), 1));
-        p.setBrush(Qt::NoBrush);
-        p.drawRect(frame);
-        const QRectF shown = dragging() ? draft_ : committed_;
-        if (shown.isNull()) {
-            p.setPen(QColor(255, 255, 255, 230));
-            p.fillRect(QRectF(frame.left(), frame.center().y() - 14, frame.width(), 28), QColor(0, 0, 0, 150));
-            p.drawText(QRectF(frame.left(), frame.center().y() - 14, frame.width(), 28), Qt::AlignCenter,
-                       QStringLiteral("拖动框选共享区域"));
-            return;
-        }
-        const QRectF sel = toWidget(shown);
+        const QRectF shown =
+            mode_ != None && draft_.isValid() ? draft_ : (committed_.isValid() ? committed_ : fit(QRectF(0, 0, 1, 1)));
+        const QRectF selected = toWidget(shown);
         QPainterPath shade;
         shade.setFillRule(Qt::OddEvenFill);
         shade.addRect(frame);
-        shade.addRect(sel);
-        p.fillPath(shade, QColor(0, 0, 0, 165));
-        p.setPen(QPen(QColor(255, 255, 255, 230), 1.5));
-        p.drawRect(sel);
-        p.setPen(QPen(QColor(0, 0, 0, 160), 1.0, Qt::DashLine));
-        p.drawRect(sel.adjusted(1.5, 1.5, -1.5, -1.5));
+        shade.addRect(selected);
+        p.fillPath(shade, QColor(0, 0, 0, 145));
+        p.setPen(QPen(QColor("#00aeec"), 2));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(selected);
         p.setPen(Qt::NoPen);
-        p.setBrush(Qt::white);
-        for (const QPointF &c : {sel.topLeft(), sel.topRight(), sel.bottomLeft(), sel.bottomRight(),
-                                 QPointF(sel.center().x(), sel.top()), QPointF(sel.center().x(), sel.bottom()),
-                                 QPointF(sel.left(), sel.center().y()), QPointF(sel.right(), sel.center().y())})
-            p.drawRect(QRectF(c - QPointF(3.5, 3.5), QSizeF(7, 7)));
+        p.setBrush(QColor("#00aeec"));
+        for (const auto &point :
+             {selected.topLeft(), selected.topRight(), selected.bottomLeft(), selected.bottomRight()})
+            p.drawRect(QRectF(point - QPointF(4, 4), QSizeF(8, 8)));
         if (hasFocus()) {
             p.setBrush(Qt::NoBrush);
-            p.setPen(QPen(palette().highlight().color(), 2));
+            p.setPen(QPen(QColor("#00aeec"), 1));
             p.drawRect(rect().adjusted(1, 1, -1, -1));
         }
     }
-
     void mousePressEvent(QMouseEvent *e) override
     {
-        if (image_.isNull() || e->button() != Qt::LeftButton) { QWidget::mousePressEvent(e); return; }
-        setFocus(Qt::MouseFocusReason);
-        mode_ = None;
-        draft_ = QRectF();
-        edges_ = 0;
-        moved_ = false;
-        const QPointF pos = e->position();
-        press_ = normalized(pos);
-        pressWidget_ = pos;
-        origin_ = committed_.isNull() ? QRect() : toPx(committed_);
-        if (!committed_.isNull()) {
-            const QRectF sel = toWidget(committed_);
-            if (sel.adjusted(-HandleReach, -HandleReach, HandleReach, HandleReach).contains(pos)) {
-                if (std::abs(pos.x() - sel.left()) <= HandleReach) edges_ |= Left;
-                else if (std::abs(pos.x() - sel.right()) <= HandleReach) edges_ |= Right;
-                if (std::abs(pos.y() - sel.top()) <= HandleReach) edges_ |= Top;
-                else if (std::abs(pos.y() - sel.bottom()) <= HandleReach) edges_ |= Bottom;
-                if (edges_) mode_ = Resize;
-                else if (sel.contains(pos)) mode_ = Move;
-            }
+        if (image_.isNull() || e->button() != Qt::LeftButton) {
+            QWidget::mousePressEvent(e);
+            return;
         }
-        // A new selection can only start on the picture; the letterbox is inert.
-        if (mode_ == None && frameRect().contains(pos)) mode_ = Create;
-        if (mode_ == None) { e->ignore(); return; }
+        setFocus(Qt::MouseFocusReason);
+        cancelDrag();
+        edges_ = 0;
+        press_ = normalized(e->position());
+        pressWidget_ = e->position();
+        const QRectF shown = committed_.isValid() ? committed_ : fit(QRectF(0, 0, 1, 1));
+        origin_ = toPx(shown);
+        const QRectF selected = toWidget(shown);
+        if (selected.adjusted(-HandleReach, -HandleReach, HandleReach, HandleReach).contains(e->position())) {
+            if (std::abs(e->position().x() - selected.left()) <= HandleReach)
+                edges_ |= Left;
+            else if (std::abs(e->position().x() - selected.right()) <= HandleReach)
+                edges_ |= Right;
+            if (std::abs(e->position().y() - selected.top()) <= HandleReach)
+                edges_ |= Top;
+            else if (std::abs(e->position().y() - selected.bottom()) <= HandleReach)
+                edges_ |= Bottom;
+            mode_ = edges_ ? Resize : Move;
+        } else if (frameRect().contains(e->position()))
+            mode_ = Create;
+        else {
+            e->ignore();
+            return;
+        }
         e->accept();
     }
     void mouseMoveEvent(QMouseEvent *e) override
     {
-        if (image_.isNull()) { QWidget::mouseMoveEvent(e); return; }
+        if (image_.isNull())
+            return;
         if (mode_ == None) {
             updateCursor(e->position());
-            QWidget::mouseMoveEvent(e);
             return;
         }
         const QPointF delta = e->position() - pressWidget_;
-        if (!moved_ && std::abs(delta.x()) < DragThreshold && std::abs(delta.y()) < DragThreshold) return;
+        if (!moved_ && std::abs(delta.x()) < DragThreshold && std::abs(delta.y()) < DragThreshold)
+            return;
         moved_ = true;
         const QPointF now = normalized(e->position());
-        const int w = image_.width(), h = image_.height();
-        const int nx = qRound(now.x() * w), ny = qRound(now.y() * h);
-        QRect next = origin_;
+        const double w = pixels_.width(), h = pixels_.height();
+        QRectF next;
         if (mode_ == Create) {
-            const int ax = qRound(press_.x() * w), ay = qRound(press_.y() * h);
-            int x0 = std::min(ax, nx), x1 = std::max(ax, nx), y0 = std::min(ay, ny), y1 = std::max(ay, ny);
-            if (x1 == x0) { if (x1 < w) ++x1; else --x0; }
-            if (y1 == y0) { if (y1 < h) ++y1; else --y0; }
-            next = QRect(x0, y0, x1 - x0, y1 - y0);
+            const QRectF bounds(press_, now);
+            next = toPx(fit(bounds.normalized()));
         } else if (mode_ == Move) {
-            const int dx = qRound((now.x() - press_.x()) * w), dy = qRound((now.y() - press_.y()) * h);
-            next.moveTo(std::clamp(origin_.x() + dx, 0, w - origin_.width()),
-                        std::clamp(origin_.y() + dy, 0, h - origin_.height()));
-        } else {
-            int l = origin_.x(), t = origin_.y(), r = origin_.x() + origin_.width(),
-                b = origin_.y() + origin_.height();
-            if (edges_ & Left) l = std::min(nx, r - 1);
-            if (edges_ & Right) r = std::max(nx, l + 1);
-            if (edges_ & Top) t = std::min(ny, b - 1);
-            if (edges_ & Bottom) b = std::max(ny, t + 1);
-            next = QRect(l, t, r - l, b - t);
-        }
-        draft_ = fromPx(next);
+            next = origin_;
+            next.moveTo(std::clamp(origin_.x() + (now.x() - press_.x()) * w, 0.0, w - origin_.width()),
+                        std::clamp(origin_.y() + (now.y() - press_.y()) * h, 0.0, h - origin_.height()));
+        } else
+            next = resized(origin_, QPointF(now.x() * w, now.y() * h), edges_);
+        if (next.width() > 0 && next.height() > 0)
+            draft_ = fromPx(next);
         update();
         e->accept();
     }
     void mouseReleaseEvent(QMouseEvent *e) override
     {
-        if (mode_ == None || e->button() != Qt::LeftButton) { QWidget::mouseReleaseEvent(e); return; }
+        if (mode_ == None || e->button() != Qt::LeftButton) {
+            QWidget::mouseReleaseEvent(e);
+            return;
+        }
         const QRectF result = draft_;
-        const bool apply = moved_ && !result.isNull();
+        const bool apply = moved_ && result.isValid();
         cancelDrag();
-        if (apply) commit(result);
+        if (apply)
+            commit(result);
         updateCursor(e->position());
         e->accept();
     }
     void keyPressEvent(QKeyEvent *e) override
     {
-        if (image_.isNull()) { QWidget::keyPressEvent(e); return; }
-        if (e->key() == Qt::Key_Escape && mode_ != None) { cancelDrag(); e->accept(); return; }
-        const int step = e->modifiers().testFlag(Qt::ShiftModifier) ? 10 : 1;
-        const bool resize = e->modifiers().testFlag(Qt::ControlModifier);
-        int dx = 0, dy = 0;
-        switch (e->key()) {
-        case Qt::Key_Left: dx = -step; break;
-        case Qt::Key_Right: dx = step; break;
-        case Qt::Key_Up: dy = -step; break;
-        case Qt::Key_Down: dy = step; break;
-        case Qt::Key_Delete: case Qt::Key_Backspace: clear(); e->accept(); return;
-        case Qt::Key_A:
-            if (resize) { cancelDrag(); selectFull(); e->accept(); return; }
+        if (image_.isNull()) {
             QWidget::keyPressEvent(e);
             return;
-        default: QWidget::keyPressEvent(e); return;
+        }
+        if (e->key() == Qt::Key_Escape && mode_ != None) {
+            cancelDrag();
+            e->accept();
+            return;
+        }
+        if (e->key() == Qt::Key_Delete || e->key() == Qt::Key_Backspace) {
+            clear();
+            e->accept();
+            return;
+        }
+        const bool resize = e->modifiers().testFlag(Qt::ControlModifier);
+        if (e->key() == Qt::Key_A && resize) {
+            selectFull();
+            e->accept();
+            return;
+        }
+        double dx = 0, dy = 0;
+        const int step = e->modifiers().testFlag(Qt::ShiftModifier) ? 10 : 1;
+        if (e->key() == Qt::Key_Left)
+            dx = -step;
+        else if (e->key() == Qt::Key_Right)
+            dx = step;
+        else if (e->key() == Qt::Key_Up)
+            dy = -step;
+        else if (e->key() == Qt::Key_Down)
+            dy = step;
+        else {
+            QWidget::keyPressEvent(e);
+            return;
         }
         cancelDrag();
-        const int w = image_.width(), h = image_.height();
-        QRect r = committed_.isNull() ? QRect(w / 4, h / 4, std::max(1, w / 2), std::max(1, h / 2))
-                                      : toPx(committed_);
-        if (committed_.isNull() || !resize) {
-            r.moveTo(std::clamp(r.x() + dx, 0, w - r.width()), std::clamp(r.y() + dy, 0, h - r.height()));
-        } else {
-            r.setWidth(std::clamp(r.width() + dx, 1, w - r.x()));
-            r.setHeight(std::clamp(r.height() + dy, 1, h - r.y()));
-        }
-        commit(fromPx(r));
+        QRectF next = toPx(committed_.isValid() ? committed_ : fit(QRectF(0, 0, 1, 1)));
+        if (resize)
+            next = resized(next, next.bottomRight() + QPointF(dx, dy), dx ? Right : Bottom);
+        else
+            next.moveTo(std::clamp(next.x() + dx, 0.0, double(pixels_.width()) - next.width()),
+                        std::clamp(next.y() + dy, 0.0, double(pixels_.height()) - next.height()));
+        commit(fromPx(next));
         e->accept();
     }
-    void focusInEvent(QFocusEvent *e) override { update(); QWidget::focusInEvent(e); }
     void focusOutEvent(QFocusEvent *e) override
     {
         cancelDrag();
@@ -279,77 +334,91 @@ protected:
 private:
     enum Mode { None, Create, Move, Resize };
     enum Edge { Left = 1, Right = 2, Top = 4, Bottom = 8 };
-
-    bool dragging() const { return mode_ != None && !draft_.isNull(); }
-    QRect toPx(const QRectF &n) const
+    QRectF resized(const QRectF &original, QPointF cursor, int edges) const
     {
-        const int w = image_.width(), h = image_.height();
-        const int x0 = std::clamp(qRound(n.left() * w), 0, w - 1), y0 = std::clamp(qRound(n.top() * h), 0, h - 1);
-        const int x1 = std::clamp(qRound(n.right() * w), x0 + 1, w), y1 = std::clamp(qRound(n.bottom() * h), y0 + 1, h);
-        return QRect(x0, y0, x1 - x0, y1 - y0);
+        const double ratioValue = double(ratio().width()) / ratio().height();
+        const bool horizontal = edges & (Left | Right), vertical = edges & (Top | Bottom);
+        const double ax = edges & Left ? original.right() : (edges & Right ? original.left() : original.center().x());
+        const double ay = edges & Top ? original.bottom() : (edges & Bottom ? original.top() : original.center().y());
+        const double maxW =
+            horizontal ? (edges & Left ? ax : pixels_.width() - ax) : 2 * std::min(ax, pixels_.width() - ax);
+        const double maxH =
+            vertical ? (edges & Top ? ay : pixels_.height() - ay) : 2 * std::min(ay, pixels_.height() - ay);
+        double width = horizontal ? std::max(1.0, (edges & Left ? ax - cursor.x() : cursor.x() - ax))
+                                  : std::max(1.0, (edges & Top ? ay - cursor.y() : cursor.y() - ay)) * ratioValue;
+        if (horizontal && vertical)
+            width = std::min(width, std::max(1.0, (edges & Top ? ay - cursor.y() : cursor.y() - ay)) * ratioValue);
+        width = std::max(0.0, std::min({width, maxW, maxH * ratioValue}));
+        const double height = width / ratioValue;
+        return QRectF(horizontal ? (edges & Left ? ax - width : ax) : ax - width / 2,
+                      vertical ? (edges & Top ? ay - height : ay) : ay - height / 2, width, height);
     }
-    QRectF fromPx(const QRect &r) const
+    QRectF toPx(const QRectF &n) const
     {
-        const double w = image_.width(), h = image_.height();
-        return QRectF(r.x() / w, r.y() / h, r.width() / w, r.height() / h);
+        return QRectF(n.x() * pixels_.width(), n.y() * pixels_.height(), n.width() * pixels_.width(),
+                      n.height() * pixels_.height());
+    }
+    QRectF fromPx(const QRectF &r) const
+    {
+        return QRectF(r.x() / pixels_.width(), r.y() / pixels_.height(), r.width() / pixels_.width(),
+                      r.height() / pixels_.height());
     }
     QRectF frameRect() const
     {
         const QRectF avail = QRectF(rect()).adjusted(12, 12, -12, -12);
-        if (image_.isNull() || avail.width() <= 0 || avail.height() <= 0) return avail;
-        const double scale = std::min(avail.width() / image_.width(), avail.height() / image_.height());
-        const QSizeF size(image_.width() * scale, image_.height() * scale);
-        return QRectF(QPointF(avail.center().x() - size.width() / 2, avail.center().y() - size.height() / 2), size);
+        if (!pixels_.isValid())
+            return avail;
+        const double scale = std::min(avail.width() / pixels_.width(), avail.height() / pixels_.height());
+        const QSizeF size(pixels_.width() * scale, pixels_.height() * scale);
+        return QRectF(avail.center() - QPointF(size.width() / 2, size.height() / 2), size);
     }
     QRectF toWidget(const QRectF &n) const
     {
-        const QRectF f = frameRect();
-        return QRectF(f.left() + n.left() * f.width(), f.top() + n.top() * f.height(), n.width() * f.width(),
+        const auto f = frameRect();
+        return QRectF(f.x() + n.x() * f.width(), f.y() + n.y() * f.height(), n.width() * f.width(),
                       n.height() * f.height());
     }
-    QPointF normalized(const QPointF &p) const
+    QPointF normalized(QPointF p) const
     {
-        const QRectF f = frameRect();
-        return QPointF(std::clamp((p.x() - f.left()) / std::max(1.0, f.width()), 0.0, 1.0),
-                       std::clamp((p.y() - f.top()) / std::max(1.0, f.height()), 0.0, 1.0));
+        const auto f = frameRect();
+        return QPointF(std::clamp((p.x() - f.x()) / std::max(1.0, f.width()), 0.0, 1.0),
+                       std::clamp((p.y() - f.y()) / std::max(1.0, f.height()), 0.0, 1.0));
     }
-    void updateCursor(const QPointF &pos)
+    void updateCursor(QPointF p)
     {
-        Qt::CursorShape shape = frameRect().contains(pos) ? Qt::CrossCursor : Qt::ArrowCursor;
-        if (!committed_.isNull()) {
-            const QRectF sel = toWidget(committed_);
-            if (sel.adjusted(-HandleReach, -HandleReach, HandleReach, HandleReach).contains(pos)) {
-                const bool l = std::abs(pos.x() - sel.left()) <= HandleReach;
-                const bool r = std::abs(pos.x() - sel.right()) <= HandleReach;
-                const bool t = std::abs(pos.y() - sel.top()) <= HandleReach;
-                const bool b = std::abs(pos.y() - sel.bottom()) <= HandleReach;
-                if ((l && t) || (r && b)) shape = Qt::SizeFDiagCursor;
-                else if ((r && t) || (l && b)) shape = Qt::SizeBDiagCursor;
-                else if (l || r) shape = Qt::SizeHorCursor;
-                else if (t || b) shape = Qt::SizeVerCursor;
-                else if (sel.contains(pos)) shape = Qt::SizeAllCursor;
-            }
+        auto shape = frameRect().contains(p) ? Qt::SizeAllCursor : Qt::ArrowCursor;
+        const auto selected = toWidget(committed_.isValid() ? committed_ : fit(QRectF(0, 0, 1, 1)));
+        if (selected.adjusted(-HandleReach, -HandleReach, HandleReach, HandleReach).contains(p)) {
+            const bool x =
+                std::abs(p.x() - selected.left()) <= HandleReach || std::abs(p.x() - selected.right()) <= HandleReach;
+            const bool y =
+                std::abs(p.y() - selected.top()) <= HandleReach || std::abs(p.y() - selected.bottom()) <= HandleReach;
+            if (x && y)
+                shape = (std::abs(p.x() - selected.left()) <= HandleReach) ==
+                                (std::abs(p.y() - selected.top()) <= HandleReach)
+                            ? Qt::SizeFDiagCursor
+                            : Qt::SizeBDiagCursor;
+            else if (x)
+                shape = Qt::SizeHorCursor;
+            else if (y)
+                shape = Qt::SizeVerCursor;
         }
         setCursor(shape);
     }
-    void commit(const QRectF &r)
+    void commit(QRectF crop)
     {
-        if (r == committed_) return;
-        committed_ = r;
+        if (crop == committed_)
+            return;
+        committed_ = crop;
         update();
-        notify();
+        if (edited)
+            edited();
     }
-    void notify()
-    {
-        if (edited) edited();
-    }
-
     QImage image_;
+    QSize pixels_, explicitRatio_;
     QString error_;
-    QRectF committed_, draft_;
-    QRect origin_;
+    QRectF committed_, draft_, origin_;
     QPointF press_, pressWidget_;
-    double aspect_ = 0;
     Mode mode_ = None;
     int edges_ = 0;
     bool moved_ = false;
@@ -365,11 +434,31 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
     setAttribute(Qt::WA_QuitOnClose, false);
     setSizeGripEnabled(true);
     setMinimumSize(480, 420);
-    resize(620, 520);
+    resize(760, 670);
+    setStyleSheet(QStringLiteral(
+        "QDialog#videoLinkWindow, QDialog#videoLinkWindow * { font-family: 'Microsoft YaHei UI'; }"
+        "QDialog#videoLinkWindow { background: #242628; color: #f1f2f3; }"
+        "QLabel { color: #c8cbd0; font-size: 13px; }"
+        "QLabel#videoLinkPhase { color: #ffffff; font-size: 18px; font-weight: 600; }"
+        "QLabel#videoLinkSelection, QLabel#videoLinkTransport { color: #a2a7ae; font-size: 12px; }"
+        "QPushButton { min-height: 30px; padding: 0 18px; border: 1px solid #50545a; border-radius: 4px; background: "
+        "#34373b; color: #e6e8eb; }"
+        "QPushButton:hover { background: #454950; }"
+        "QPushButton:disabled { color: #777c84; border-color: #3b3e43; background: #2c2f32; }"
+        "QPushButton#videoLinkCropConfirm, QPushButton#videoLinkInvite, QPushButton#videoLinkAccept { background: "
+        "#00aeec; border-color: #00aeec; color: white; }"
+        "QPushButton#videoLinkCropConfirm:disabled, QPushButton#videoLinkInvite:disabled, "
+        "QPushButton#videoLinkAccept:disabled { background: #33434b; border-color: #33434b; color: #7c8990; }"
+        "QLineEdit { min-height: 32px; padding: 0 10px; background: #17191b; border: 1px solid #50545a; border-radius: "
+        "4px; color: #f1f2f3; }"
+        "QLineEdit:focus { border-color: #00aeec; }"
+        "QListWidget { background: #17191b; color: #e6e8eb; border: 1px solid #50545a; border-radius: 4px; }"
+        "QListWidget::item { padding: 10px; } QListWidget::item:selected { background: #174b5e; }"
+        "QListWidget::item:disabled { color: #8a8f97; }"));
 
     auto *layout = new QVBoxLayout(this);
-    layout->setContentsMargins(12, 10, 12, 10);
-    layout->setSpacing(6);
+    layout->setContentsMargins(22, 18, 22, 18);
+    layout->setSpacing(12);
 
     phase_ = label(this);
     phase_->setObjectName(QStringLiteral("videoLinkPhase"));
@@ -377,6 +466,9 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
     font.setBold(true);
     phase_->setFont(font);
     layout->addWidget(phase_);
+    auto *intro = label(this);
+    intro->setText(QStringLiteral("视频连线是主播之间进行实时视频互动的工具，你可以邀请你的好友主播进行连线哦"));
+    layout->addWidget(intro);
     message_ = label(this);
     message_->setObjectName(QStringLiteral("videoLinkMessage"));
     layout->addWidget(message_);
@@ -389,16 +481,20 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
     transport_ = label(this);
     transport_->setObjectName(QStringLiteral("videoLinkTransport"));
     layout->addWidget(transport_);
-    runtime_ = new QPushButton(QStringLiteral("选择官方直播姬目录…"), this);
+    runtime_ = new QPushButton(QStringLiteral("重试准备视频组件"), this);
     runtime_->setObjectName(QStringLiteral("videoLinkRuntime"));
     runtime_->setAutoDefault(false);
-    runtime_->setToolTip(QStringLiteral("选择已安装的官方直播姬目录，或其解压后的目录"));
+    runtime_->setToolTip(QStringLiteral("自动下载并检查视频连线所需组件"));
     auto *runtimeRow = new QHBoxLayout;
     runtimeRow->addWidget(runtime_);
     runtimeRow->addStretch();
     layout->addLayout(runtimeRow);
 
     canvas_ = new VideoLinkCanvas(this);
+    auto *cropTitle = label(this);
+    cropTitle->setText(QStringLiteral("拖动调整画面截取位置"));
+    cropTitle->setStyleSheet(QStringLiteral("color: #00aeec; font-size: 14px;"));
+    layout->addWidget(cropTitle);
     layout->addWidget(canvas_, 1);
 
     auto *tools = new QHBoxLayout;
@@ -406,7 +502,7 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
     selection_->setObjectName(QStringLiteral("videoLinkSelection"));
     refresh_ = new QPushButton(QStringLiteral("刷新预览"), this);
     refresh_->setObjectName(QStringLiteral("videoLinkRefresh"));
-    full_ = new QPushButton(QStringLiteral("完整画面"), this);
+    full_ = new QPushButton(QStringLiteral("重置位置"), this);
     full_->setObjectName(QStringLiteral("videoLinkFull"));
     clear_ = new QPushButton(QStringLiteral("清除"), this);
     clear_->setObjectName(QStringLiteral("videoLinkClear"));
@@ -416,6 +512,19 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
         tools->addWidget(b);
     }
     layout->addLayout(tools);
+    auto *cropActions = new QHBoxLayout;
+    auto *cropNote = label(this);
+    cropNote->setText(QStringLiteral("截取画面仅分享给对方；点击确定后生效"));
+    cropActions->addWidget(cropNote, 1);
+    cropCancel_ = new QPushButton(QStringLiteral("取消"), this);
+    cropCancel_->setObjectName(QStringLiteral("videoLinkCropCancel"));
+    cropConfirm_ = new QPushButton(QStringLiteral("确定"), this);
+    cropConfirm_->setObjectName(QStringLiteral("videoLinkCropConfirm"));
+    cropCancel_->setAutoDefault(false);
+    cropConfirm_->setAutoDefault(false);
+    cropActions->addWidget(cropCancel_);
+    cropActions->addWidget(cropConfirm_);
+    layout->addLayout(cropActions);
 
     auto *inviteRow = new QHBoxLayout;
     auto *uidLabel = uidLabel_ = new QLabel(QStringLiteral("对方 UID"), this);
@@ -427,12 +536,41 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
     uid_->setClearButtonEnabled(true);
     uid_->setAccessibleName(QStringLiteral("对方 UID"));
     uidLabel->setBuddy(uid_);
-    invite_ = new QPushButton(QStringLiteral("发送邀请"), this);
+    invite_ = new QPushButton(QStringLiteral("邀请主播连线"), this);
     invite_->setObjectName(QStringLiteral("videoLinkInvite"));
     inviteRow->addWidget(uidLabel);
     inviteRow->addWidget(uid_, 1);
+    friendOpen_ = new QPushButton(QStringLiteral("好友主播"), this);
+    friendOpen_->setObjectName(QStringLiteral("videoLinkFriendsOpen"));
+    friendOpen_->setAutoDefault(false);
+    inviteRow->addWidget(friendOpen_);
     inviteRow->addWidget(invite_);
     layout->addLayout(inviteRow);
+
+    friendsPanel_ = new QWidget(this);
+    friendsPanel_->setObjectName(QStringLiteral("videoLinkFriendsPanel"));
+    auto *friendsLayout = new QVBoxLayout(friendsPanel_);
+    friendsLayout->setContentsMargins(0, 0, 0, 0);
+    friendList_ = new QListWidget(friendsPanel_);
+    friendList_->setObjectName(QStringLiteral("videoLinkFriendsList"));
+    friendList_->setMinimumHeight(100);
+    friendList_->setMaximumHeight(180);
+    friendList_->setSelectionMode(QAbstractItemView::SingleSelection);
+    friendsLayout->addWidget(friendList_);
+    auto *friendActions = new QHBoxLayout;
+    friendStatus_ = label(friendsPanel_);
+    friendStatus_->setObjectName(QStringLiteral("videoLinkFriendsStatus"));
+    friendActions->addWidget(friendStatus_, 1);
+    friendRefresh_ = new QPushButton(QStringLiteral("刷新"), friendsPanel_);
+    friendRefresh_->setObjectName(QStringLiteral("videoLinkFriendsRefresh"));
+    friendMore_ = new QPushButton(QStringLiteral("加载更多"), friendsPanel_);
+    friendMore_->setObjectName(QStringLiteral("videoLinkFriendsMore"));
+    friendUse_ = new QPushButton(QStringLiteral("选用此主播"), friendsPanel_);
+    friendUse_->setObjectName(QStringLiteral("videoLinkFriendsUse"));
+    for (auto *button : {friendRefresh_, friendMore_, friendUse_}) { button->setAutoDefault(false); friendActions->addWidget(button); }
+    friendsLayout->addLayout(friendActions);
+    layout->addWidget(friendsPanel_);
+    friendsPanel_->hide();
 
     hint_ = label(this);
     hint_->setObjectName(QStringLiteral("videoLinkHint"));
@@ -445,12 +583,13 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
     reject_->setObjectName(QStringLiteral("videoLinkReject"));
     cancel_ = new QPushButton(QStringLiteral("取消邀请"), this);
     cancel_->setObjectName(QStringLiteral("videoLinkCancel"));
-    leave_ = new QPushButton(QStringLiteral("挂断"), this);
+    leave_ = new QPushButton(QStringLiteral("结束连线"), this);
     leave_->setObjectName(QStringLiteral("videoLinkLeave"));
     close_ = new QPushButton(QStringLiteral("关闭窗口"), this);
     close_->setObjectName(QStringLiteral("videoLinkClose"));
     close_->setToolTip(QStringLiteral("关闭窗口不会结束已建立的连线"));
-    for (auto *b : {invite_, accept_, reject_, cancel_, leave_, close_}) b->setAutoDefault(false);
+    for (auto *b : {invite_, accept_, reject_, cancel_, leave_, close_})
+        b->setAutoDefault(false);
     actions->addWidget(accept_);
     actions->addWidget(reject_);
     actions->addWidget(cancel_);
@@ -462,35 +601,78 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
     canvas_->edited = [this] { onCropEdited(); };
     connect(refresh_, &QPushButton::clicked, this, &VideoLinkWindow::previewRequested);
     connect(full_, &QPushButton::clicked, this, [this] {
-        if (!canvas_->hasImage()) return;
+        if (!canvas_->hasImage())
+            return;
         canvas_->selectFull();
         canvas_->setFocus();
     });
-    connect(clear_, &QPushButton::clicked, canvas_, [this] { canvas_->clear(); });
+    connect(clear_, &QPushButton::clicked, this, [this] { clearSelection(); });
+    connect(cropCancel_, &QPushButton::clicked, this, [this] {
+        canvas_->setSelection(acceptedCrop_);
+        updateView();
+    });
+    connect(cropConfirm_, &QPushButton::clicked, this, [this] {
+        if (!canvas_->hasImage())
+            return;
+        if (!canvas_->selection().isValid())
+            canvas_->selectFull();
+        acceptedCrop_ = canvas_->selection();
+        if (acceptedCrop_ != lastCrop_) {
+            lastCrop_ = acceptedCrop_;
+            emit cropChanged(acceptedCrop_);
+        }
+        updateView();
+    });
     connect(uid_, &QLineEdit::textChanged, this, [this] { updateView(); });
+    connect(uid_, &QLineEdit::textEdited, this, [this] { selectedFriendUid_ = 0; selectedFriendName_.clear(); updateView(); });
+    connect(friendOpen_, &QPushButton::clicked, this, [this] {
+        if (!friends_ || !friends_->allowed() || (session_ && session_->busy())) return;
+        friendsPanel_->show(); friends_->refresh();
+    });
+    connect(friendRefresh_, &QPushButton::clicked, this, [this] { if (friends_ && (!session_ || !session_->busy())) friends_->refresh(); });
+    connect(friendMore_, &QPushButton::clicked, this, [this] { if (friends_ && (!session_ || !session_->busy())) friends_->more(); });
+    connect(friendList_, &QListWidget::itemSelectionChanged, this, [this] { updateView(); });
+    connect(friendUse_, &QPushButton::clicked, this, [this] {
+        auto *item = friendList_->currentItem();
+        const auto id = item ? item->data(Qt::UserRole).toLongLong() : 0;
+        if (!friends_ || !friends_->canSelect(id) || (session_ && session_->busy())) return;
+        // Selection is deliberately not an invitation. The existing explicit
+        // Invite action and its account/room/crop checks remain authoritative.
+        selectedFriendUid_ = id; selectedFriendName_ = item->data(Qt::UserRole + 1).toString();
+        uid_->setText(QString::number(id));
+        uid_->setToolTip(item->data(Qt::UserRole + 1).toString());
+        friendsPanel_->hide();
+    });
     connect(uid_, &QLineEdit::returnPressed, invite_, &QPushButton::click);
     connect(runtime_, &QPushButton::clicked, this, [this] {
-        const QString directory = chooseRuntimeDirectory();
-        // The call state may have changed while the chooser was open.
         const auto phase = session_ ? session_->phase() : VideoLinkSession::Phase::Idle;
-        if (!directory.isEmpty() && session_ && (phase == VideoLinkSession::Phase::Idle || phase == VideoLinkSession::Phase::Ended))
-            emit runtimeDirectorySelected(directory);
+        if (session_ && (phase == VideoLinkSession::Phase::Idle || phase == VideoLinkSession::Phase::Ended))
+            emit runtimeSetupRequested();
     });
     connect(close_, &QPushButton::clicked, this, &QWidget::close);
     connect(invite_, &QPushButton::clicked, this, [this] {
         qint64 uid = 0;
-        if (session_ && session_->canInvite() && transportAvailable_ && validCrop(canvas_->selection()) &&
+        if (session_ && session_->canInvite() && transportAvailable_ && validCrop(selectedCrop()) &&
             canvas_->hasImage() && uidValid(&uid))
             session_->invite(uid);
     });
     connect(accept_, &QPushButton::clicked, this, [this] {
-        if (session_ && session_->canAccept() && transportAvailable_ && validCrop(canvas_->selection()) &&
+        if (session_ && session_->canAccept() && transportAvailable_ && validCrop(selectedCrop()) &&
             canvas_->hasImage())
             session_->accept();
     });
-    connect(reject_, &QPushButton::clicked, this, [this] { if (session_ && session_->canReject()) session_->reject(); });
-    connect(cancel_, &QPushButton::clicked, this, [this] { if (session_ && session_->canCancel()) session_->cancel(); });
-    connect(leave_, &QPushButton::clicked, this, [this] { if (session_ && session_->canLeave()) session_->leave(); });
+    connect(reject_, &QPushButton::clicked, this, [this] {
+        if (session_ && session_->canReject())
+            session_->reject();
+    });
+    connect(cancel_, &QPushButton::clicked, this, [this] {
+        if (session_ && session_->canCancel())
+            session_->cancel();
+    });
+    connect(leave_, &QPushButton::clicked, this, [this] {
+        if (session_ && session_->canLeave())
+            session_->leave();
+    });
     if (session_) {
         connect(session_, &VideoLinkSession::changed, this, &VideoLinkWindow::onSessionChanged);
         context_ = static_cast<quint64>(session_->contextVersion());
@@ -502,8 +684,52 @@ VideoLinkWindow::VideoLinkWindow(VideoLinkSession *session, QWidget *parent)
 
 QRectF VideoLinkWindow::selectedCrop() const
 {
-    const QRectF r = canvas_->selection();
+    const QRectF r = acceptedCrop_;
     return validCrop(r) ? r : QRectF();
+}
+
+QSize VideoLinkWindow::programSize() const
+{
+    return canvas_->sourceSize();
+}
+
+void VideoLinkWindow::setFriendsModel(VideoLinkFriends *friends)
+{
+    if (friends_) disconnect(friends_, nullptr, this, nullptr);
+    friends_ = friends;
+    if (friends_) connect(friends_, &VideoLinkFriends::changed, this, [this] { updateFriendsView(); updateView(); });
+    updateFriendsView(); updateView();
+}
+void VideoLinkWindow::updateFriendsView()
+{
+    const auto *current = friendList_->currentItem();
+    const auto selected = current ? current->data(Qt::UserRole).toLongLong() : 0;
+    const QSignalBlocker block(friendList_);
+    friendList_->clear();
+    if (friends_) for (const auto &entry : friends_->entries()) {
+        auto *item = new QListWidgetItem(QStringLiteral("%1    UID %2%3").arg(entry.name).arg(entry.uid)
+            .arg(entry.reason.isEmpty() ? QString() : QStringLiteral("\n%1").arg(entry.reason)), friendList_);
+        item->setData(Qt::UserRole, entry.uid); item->setData(Qt::UserRole + 1, entry.name);
+        if (!entry.reason.isEmpty()) item->setFlags(item->flags() & ~Qt::ItemIsEnabled & ~Qt::ItemIsSelectable);
+        if (entry.uid == selected) friendList_->setCurrentItem(item);
+    }
+    friendStatus_->setText(friends_ ? friends_->message() : QStringLiteral("请在当前账号的直播间开播后选择好友主播。"));
+}
+
+void VideoLinkWindow::setCaptureAspectRatio(QSize pixelRatio)
+{
+    if (!pixelRatio.isEmpty() && (!pixelRatio.isValid() || pixelRatio.width() > 32768 || pixelRatio.height() > 32768))
+        return;
+    if (!canvas_->setRatio(pixelRatio)) { updateView(); return; }
+    if (acceptedCrop_.isValid()) {
+        acceptedCrop_ = canvas_->fit(acceptedCrop_);
+        canvas_->setSelection(acceptedCrop_);
+        if (acceptedCrop_ != lastCrop_) {
+            lastCrop_ = acceptedCrop_;
+            emit cropChanged(acceptedCrop_);
+        }
+    }
+    updateView();
 }
 
 void VideoLinkWindow::setTransportStatus(bool available, const QString &reason)
@@ -513,23 +739,27 @@ void VideoLinkWindow::setTransportStatus(bool available, const QString &reason)
     updateView();
 }
 
+void VideoLinkWindow::setRuntimeDetails(const QString &text)
+{
+    runtimeDetails_ = text.trimmed();
+    updateView();
+}
+
 void VideoLinkWindow::setProgramPreview(const QImage &image)
 {
-    if (!isVisible()) return;
+    if (!isVisible())
+        return;
     const bool discarded = canvas_->setImage(image);
-    if (discarded) onCropEdited();
-    else updateView();
+    if (discarded)
+        clearSelection();
+    else
+        updateView();
 }
 
 void VideoLinkWindow::setPreviewError(const QString &reason)
 {
     canvas_->setError(reason.trimmed());
     updateView();
-}
-
-QString VideoLinkWindow::chooseRuntimeDirectory()
-{
-    return QFileDialog::getExistingDirectory(this, QStringLiteral("选择官方直播姬安装或解压目录"));
 }
 
 void VideoLinkWindow::showEvent(QShowEvent *event)
@@ -554,9 +784,11 @@ void VideoLinkWindow::onSessionChanged()
         // Room or account changed: the old selection and preview belong to another context.
         context_ = version;
         uid_->clear();
+        selectedFriendUid_ = 0; selectedFriendName_.clear();
         canvas_->reset();
-        onCropEdited();
-        if (isVisible()) emit previewRequested();
+        clearSelection();
+        if (isVisible())
+            emit previewRequested();
         return;
     }
     updateView();
@@ -564,10 +796,20 @@ void VideoLinkWindow::onSessionChanged()
 
 void VideoLinkWindow::onCropEdited()
 {
-    const QRectF crop = selectedCrop();
-    if (crop != lastCrop_) {
-        lastCrop_ = crop;
-        emit cropChanged(crop);
+    // Editing is a draft until the explicit native-style “确定” action.
+    // Delete is an explicit withdrawal and must stop active sharing immediately.
+    if (!canvas_->selection().isValid() && acceptedCrop_.isValid())
+        clearSelection();
+    updateView();
+}
+
+void VideoLinkWindow::clearSelection()
+{
+    acceptedCrop_ = {};
+    canvas_->setSelection({});
+    if (lastCrop_.isValid()) {
+        lastCrop_ = {};
+        emit cropChanged({});
     }
     updateView();
 }
@@ -576,7 +818,8 @@ bool VideoLinkWindow::uidValid(qint64 *uid) const
 {
     bool ok = false;
     const qint64 value = uid_->text().toLongLong(&ok);
-    if (uid && ok) *uid = value;
+    if (uid && ok)
+        *uid = value;
     return ok && value > 0;
 }
 
@@ -600,23 +843,40 @@ void VideoLinkWindow::updateView()
     invitation_->setText(invitation);
     invitation_->setVisible(!invitation.isEmpty());
     const bool locate = s && entry && !transportAvailable_;
-    transport_->setText((transportReason_.isEmpty() ? QStringLiteral("视频连线服务暂不可用")
-                                                     : QStringLiteral("视频连线服务暂不可用：") + transportReason_) +
-                        (locate ? QStringLiteral("\n已测试版本：直播姬 5.15.0.7025") : QString()));
-    transport_->setVisible(!transportAvailable_ && (entry || incoming));
+    QStringList transportText;
+    if (transportAvailable_) {
+        if (!runtimeDetails_.isEmpty())
+            transportText.append(runtimeDetails_);
+        if (!transportReason_.isEmpty())
+            transportText.append(transportReason_);
+    } else
+        transportText.append(transportReason_.isEmpty() ? QStringLiteral("正在准备视频连线组件…") : transportReason_);
+    transport_->setText(transportText.join('\n'));
+    transport_->setVisible(!transportReason_.isEmpty() ||
+                           ((!transportAvailable_ || !runtimeDetails_.isEmpty()) && (entry || incoming)));
     runtime_->setVisible(locate);
 
     const bool image = canvas_->hasImage();
     const QRectF crop = selectedCrop();
     const bool cropOk = !crop.isNull();
-    if (cropOk) {
-        const QString text = QStringLiteral("共享区域：左 %1%  上 %2%  宽 %3%  高 %4%")
-                                 .arg(crop.left() * 100, 0, 'f', 1).arg(crop.top() * 100, 0, 'f', 1)
-                                 .arg(crop.width() * 100, 0, 'f', 1).arg(crop.height() * 100, 0, 'f', 1);
+    const auto proposed = canvas_->selection().isValid() ? canvas_->selection() : canvas_->fit(QRectF(0, 0, 1, 1));
+    const auto pixels = canvas_->sourceSize();
+    const QSize ratio = canvas_->ratio();
+    const int divisor = std::gcd(ratio.width(), ratio.height());
+    if (image && proposed.isValid()) {
+        const QString text =
+            QStringLiteral("%1:%2  ·  位置 %3, %4  ·  尺寸 %5 × %6 像素%7")
+                .arg(ratio.width() / divisor)
+                .arg(ratio.height() / divisor)
+                .arg(qRound(proposed.x() * pixels.width()))
+                .arg(qRound(proposed.y() * pixels.height()))
+                .arg(qRound(proposed.width() * pixels.width()))
+                .arg(qRound(proposed.height() * pixels.height()))
+                .arg(proposed == acceptedCrop_ ? QStringLiteral("  已确认") : QStringLiteral("  待确认"));
         selection_->setText(text);
         canvas_->setAccessibleDescription(text);
     } else {
-        selection_->setText(QStringLiteral("尚未选择共享区域"));
+        selection_->setText(QStringLiteral("画面截取位置"));
         canvas_->setAccessibleDescription(selection_->text());
     }
 
@@ -626,11 +886,20 @@ void VideoLinkWindow::updateView()
     const bool uidOk = uidValid();
     refresh_->setEnabled(true);
     full_->setEnabled(image);
-    clear_->setEnabled(!canvas_->selection().isNull());
+    clear_->setEnabled(cropOk || canvas_->selection().isValid());
+    cropConfirm_->setEnabled(image && proposed.isValid());
+    cropCancel_->setEnabled(canvas_->selection().isValid() && canvas_->selection() != acceptedCrop_);
     // Phase decides what is shown; the session's can*() flags decide what is enabled.
     uidLabel_->setVisible(entry);
     uid_->setVisible(entry);
     invite_->setVisible(entry);
+    friendOpen_->setVisible(entry);
+    if (!entry) friendsPanel_->hide();
+    friendOpen_->setEnabled(entry && friends_ && friends_->allowed() && !friends_->pending());
+    friendRefresh_->setEnabled(entry && friends_ && friends_->allowed() && !friends_->pending());
+    friendMore_->setEnabled(entry && friends_ && friends_->hasMore());
+    const auto *friendItem = friendList_->currentItem();
+    friendUse_->setEnabled(entry && friends_ && friendItem && friends_->canSelect(friendItem->data(Qt::UserRole).toLongLong()));
     uid_->setEnabled(canInvite);
     invite_->setEnabled(canInvite && transportAvailable_ && selectionReady && uidOk);
     accept_->setVisible(incoming);
@@ -644,11 +913,18 @@ void VideoLinkWindow::updateView()
 
     QString hint;
     if ((entry && canInvite) || (incoming && canAccept)) {
-        if (!transportAvailable_) hint = QStringLiteral("服务暂不可用，无法%1").arg(incoming ? QStringLiteral("接受") : QStringLiteral("邀请"));
-        else if (!image) hint = QStringLiteral("需要先获取节目预览");
-        else if (!cropOk) hint = QStringLiteral("请先框选共享区域，或点“完整画面”");
-        else if (entry && !uidOk) hint = QStringLiteral("请输入对方 UID");
+        if (!transportAvailable_)
+            hint =
+                QStringLiteral("服务暂不可用，无法%1").arg(incoming ? QStringLiteral("接受") : QStringLiteral("邀请"));
+        else if (!image)
+            hint = QStringLiteral("需要先获取节目预览");
+        else if (!cropOk)
+            hint = QStringLiteral("请调整画面截取位置后点击“确定”");
+        else if (entry && !uidOk)
+            hint = QStringLiteral("请输入对方 UID");
     }
+    if (hint.isEmpty() && entry && selectedFriendUid_ > 0 && uid_->text() == QString::number(selectedFriendUid_))
+        hint = QStringLiteral("已选择好友主播：%1。点击“邀请主播连线”发出邀请。").arg(selectedFriendName_);
     hint_->setText(hint);
     hint_->setVisible(!hint.isEmpty());
 }

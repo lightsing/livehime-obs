@@ -49,6 +49,17 @@ assert all(event["media"][key] for key in ("scope", "pixels", "raw_output_starte
 assert event["media"]["frames"] > 0
 assert events[-1]["event"] == "stopped"
 
+portrait = run(["--self-test", "--publish-width", "720", "--publish-height", "1280"])
+assert portrait.returncode == 0, portrait.returncode
+portrait_event = next(body for kind, body in packets(portrait.stdout) if kind == 1 and body.get("event") == "self-test")
+assert (portrait_event["media"]["width"], portrait_event["media"]["height"]) == (720, 1280)
+assert all(portrait_event["media"][key] for key in ("scope", "pixels", "full_frame", "raw_output_started", "raw_output_active"))
+assert portrait_event["media"]["frames"] > 0
+for width, height in ((1920, 1920), (721, 1280), (0, 720)):
+    invalid_size = run(["--self-test", "--publish-width", str(width), "--publish-height", str(height)])
+    assert invalid_size.returncode == 2
+    assert all(body.get("event") != "ready" for kind, body in packets(invalid_size.stdout) if kind == 1)
+
 with tempfile.TemporaryDirectory() as folder:
     root = pathlib.Path(folder)
     (root / "obs-bilirtc").mkdir()
@@ -59,7 +70,8 @@ with tempfile.TemporaryDirectory() as folder:
     assert invalid.returncode != 0
     assert all(body.get("event") != "ready" for kind, body in packets(invalid.stdout) if kind == 1)
 
-process = subprocess.Popen([str(host), "--runtime-root", str(runtime), "--obs-root", str(obs), "--self-test-ipc"],
+process = subprocess.Popen([str(host), "--runtime-root", str(runtime), "--obs-root", str(obs), "--self-test-ipc",
+                            "--publish-width", "720", "--publish-height", "1280"],
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
 received = queue.Queue()
 
@@ -97,8 +109,8 @@ def until(predicate):
 try:
     until(lambda item: item[0] == 1 and item[1].get("event") == "offline-ready")
     # The inherited input pipe carries a cropped portrait ROI with distinguishable colors.
-    row = bytes((0, 255, 0, 255)) * 90 + bytes((0, 255, 255, 255)) * 90
-    body = b"\x02" + struct.pack(">II", 180, 360) + row * 360
+    row = bytes((0, 255, 0, 255)) * 180 + bytes((0, 255, 255, 255)) * 180
+    body = b"\x02" + struct.pack(">II", 360, 640) + row * 640
     process.stdin.write(struct.pack(">I", len(body)) + body)
     process.stdin.flush()
     for attempt in range(10):
@@ -107,11 +119,11 @@ try:
         uid_size = struct.unpack(">I", frame[:4])[0]
         assert frame[4:4 + uid_size] == b"2"
         width, height = struct.unpack(">II", frame[4 + uid_size:12 + uid_size])
-        assert (width, height) == (1280, 720)
+        assert (width, height) == (720, 1280)
         pixels = frame[12 + uid_size:]
         pixel = lambda x, y: pixels[(y * width + x) * 4:(y * width + x) * 4 + 4]
-        if pixel(550, 360) == bytes((0, 255, 0, 255)) and pixel(730, 360) == bytes((0, 255, 255, 255)):
-            assert pixel(100, 360) == bytes((0, 0, 0, 255))
+        if pixel(180, 640) == bytes((0, 255, 0, 255)) and pixel(540, 640) == bytes((0, 255, 255, 255)):
+            assert pixel(0, 0) == bytes((0, 255, 0, 255)) and pixel(719, 1279) == bytes((0, 255, 255, 255))
             break
         time.sleep(.05)
     else:
@@ -130,4 +142,4 @@ finally:
 closed = run(["--self-test-ipc"])
 assert closed.returncode == 0
 assert any(kind == 1 and body.get("event") == "stopped" for kind, body in packets(closed.stdout))
-print("Official RTC initialize/source/raw output, stdin/stdout pixels, peer isolation, wrong files, EOF shutdown: PASS")
+print("Official RTC initialize/source/raw output, landscape and portrait pixels, stdin/stdout, peer isolation, wrong files, EOF shutdown: PASS")

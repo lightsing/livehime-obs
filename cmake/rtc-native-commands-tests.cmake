@@ -1,0 +1,7 @@
+if(BUILD_TESTING)
+  add_executable(rtc-native-commands-test tests/rtc-native-commands-test.cpp src/rtc-host/native-commands.cpp)
+  target_include_directories(rtc-native-commands-test PRIVATE src)
+  target_compile_options(rtc-native-commands-test PRIVATE /W4 /permissive- /utf-8 /EHsc)
+  add_test(NAME rtc-native-commands COMMAND rtc-native-commands-test)
+  set_tests_properties(rtc-native-commands PROPERTIES TIMEOUT 10)
+endif()

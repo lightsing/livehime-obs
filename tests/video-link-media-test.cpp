@@ -218,6 +218,10 @@ int main(int argc, char **argv)
     obs_add_raw_video_callback(&scaledOutput, Frames::output, &frames);
     {
         livehime::VideoLinkMedia media;
+        check(media.setCaptureFormat(QSize(720, 1280), 30), "portrait RTC format is supported");
+        check(!media.setCaptureFormat(QSize(1920, 1920), 30) &&
+              !media.setCaptureFormat(QSize(66, 720), 30) &&
+              !media.setCaptureFormat(QSize(640, 63), 30), "reject excessive and misaligned RTC formats");
         check(media.setCaptureFormat(QSize(640, 360), 15), "configure bounded RTC encoder format");
         auto sink = [&frames](QImage image) { frames.send(std::move(image)); };
         QImage preview;
@@ -230,6 +234,8 @@ int main(int argc, char **argv)
         previewLoop.exec();
         check(preview.size() == QSize(640, 360) && color(preview, 10, 10, Qt::red) &&
               color(preview, 320, 180, Qt::green), "preview captures full clean Program on receiver thread");
+        check(preview.text("livehime.program.width") == "1920" &&
+              preview.text("livehime.program.height") == "1080", "preview carries original pixel dimensions");
         check(!media.start(QRectF(-0.1, 0, 1, 1), sink) && !media.lastError().isEmpty(),
               "reject out-of-canvas crop with actionable error");
         check(!media.start(QRectF(0, 0, 0.0001, 0.0001), sink), "reject subpixel crop");
@@ -272,6 +278,10 @@ int main(int argc, char **argv)
         check(frames.wait([&] { return color(frames.program, 10, 10, Qt::red) &&
                                       color(frames.program, 160, 90, Qt::green); }),
               "clearing peer returns to original Program without source edits");
+        check(media.setCaptureFormat(QSize(720, 1280), 30), "switch active crop delivery to portrait format");
+        media.setCrop(QRectF(0, 0, 0.25, 1));
+        check(frames.wait([&] { return frames.sent.size() == QSize(480, 1080); }),
+              "portrait crop retains its pixels without a horizontal transport canvas");
         media.stop();
         int sentAfterStop;
         int programAfterStop;

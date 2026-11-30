@@ -22,8 +22,9 @@ public:
     VideoLinkMedia &operator=(const VideoLinkMedia &) = delete;
 
     bool start(QRectF normalizedCrop, std::function<void(QImage)> sendCropped);
-    // Match the isolated RTC encoder. Defaults to 1280x720 / 30 FPS; never
-    // upscales a smaller ROI. Preview size remains independently bounded.
+    // Match the isolated RTC encoder, including portrait formats. At most
+    // 2073600 pixels, each side64..1920, width multiple4 and height multiple2.
+    // Never upscales a smaller ROI. Preview size remains independently bounded.
     bool setCaptureFormat(QSize maximumSize, int framesPerSecond);
     void setCrop(QRectF normalizedCrop);
     void setRemoteFrame(QImage frame);

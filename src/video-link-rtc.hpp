@@ -15,6 +15,8 @@ public:
     explicit VideoLinkRtc(QObject *parent = nullptr);
     ~VideoLinkRtc() override;
     static bool available(QString *reason = nullptr);
+    // File/ABI allowlist check only; available() also runs the media probe.
+    static bool supportedRuntime(const QString &root, QString *reason = nullptr, QString *packageVersion = nullptr);
     // Optional, user-owned official runtime directory. Empty restores discovery.
     static void setRuntimeDirectory(const QString &directory);
     static QString runtimeDirectory();
@@ -24,7 +26,7 @@ public:
     static void shutdown();
     // Structural validation only. Authorization comes from the owned JOIN flow.
     static bool validJoinFields(const QJsonObject &fields);
-    bool start(const QJsonObject &authorizedJoinFields);
+    bool start(const QJsonObject &authorizedJoinFields, QSize publishSize = QSize(1280, 720));
     void sendVideoFrame(const QImage &croppedFrame);
     void stop();
     bool active() const;

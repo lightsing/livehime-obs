@@ -1,6 +1,12 @@
 #include "frontend.hpp"
 #include "wire.hpp"
 #include "peer-state.hpp"
+#include "runtime-manifest.hpp"
+#include "video-spec.hpp"
+#include "native-colive.hpp"
+#include "native-video.hpp"
+#include "native-commands.hpp"
+#include "native-listener.hpp"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -11,6 +17,7 @@
 #include <QJsonDocument>
 #include <QTimer>
 #include <QThread>
+#include <QUuid>
 #include <obs-module.h>
 #include <graphics/graphics.h>
 #include <util/base.h>
@@ -30,14 +37,19 @@ std::mutex outputMutex;
 std::atomic_bool stopping = false;
 std::atomic_bool publishing = false;
 std::atomic_bool feedRevoked = false;
+std::atomic_bool nativeSdkInitialized = false;
+QSize publishSize(1280, 720);
 std::mutex membershipMutex;
 QString localUid;
 QString expectedUid;
+std::mutex nativeCommandMutex;
+nativecolive::NativeCommands *activeNativeCommands = nullptr;
 void queueWork(QJsonObject command);
 void stopFeed()
 {
     publishing = false;
     feedRevoked = true;
+    { std::lock_guard lock(nativeCommandMutex); if (activeNativeCommands) activeNativeCommands->cancel(); }
     QMetaObject::invokeMethod(QCoreApplication::instance(), [] {
         obs_enum_outputs([](void *, obs_output_t *output) {
             if (std::strcmp(obs_output_get_id(output), "bilirtc_output") == 0 && obs_output_active(output)) obs_output_force_stop(output);
@@ -59,14 +71,16 @@ void writePacket(const QByteArray &packet)
 }
 void send(const QJsonObject &object) { writePacket(rtcwire::json(object)); }
 void fail(const QString &message) { send({{"event", "error"}, {"message", message}}); }
-void discardLog(int, const char *, va_list, void *) {} // SDK logs can contain authorization fields.
-void testLog(int, const char *format, va_list args, void *) { vfprintf(stderr, format, args); fputc('\n', stderr); }
-bool digestMatches(const QString &path, const QByteArray &expected)
+void discardLog(int, const char *format, va_list, void *)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return false;
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    return hash.addData(&file) && hash.result().toHex() == expected;
+    // A fixed native service milestone only. Never forward arbitrary SDK logs,
+    // which can contain authorization or device-report fields.
+    if (format && std::strcmp(format, "[rtc service] initialize succeed") == 0) nativeSdkInitialized = true;
+}
+void testLog(int level, const char *format, va_list args, void *)
+{
+    discardLog(level, format, args, nullptr);
+    vfprintf(stderr, format, args); fputc('\n', stderr); fflush(stderr);
 }
 
 // These are the published obs-websocket C API callback layouts (API v3).
@@ -193,17 +207,17 @@ void inputFrame(const QByteArray &bytes)
     if (bytes.size() < 8 || !inputSource) return;
     const quint32 width = rtcwire::read32(bytes.constData());
     const quint32 height = rtcwire::read32(bytes.constData() + 4);
-    if (!width || !height || width > 1920 || height > 1920 ||
+    if (!rtcspec::validFrameSize(width, height) ||
         static_cast<quint64>(width) * height * 4 != static_cast<quint64>(bytes.size() - 8)) return;
     const QImage source(reinterpret_cast<const uchar *>(bytes.constData() + 8), static_cast<int>(width), static_cast<int>(height), static_cast<int>(width * 4), QImage::Format_ARGB32);
-    QImage canvas(1280, 720, QImage::Format_ARGB32); canvas.fill(Qt::black);
+    QImage canvas(publishSize, QImage::Format_ARGB32); canvas.fill(Qt::black);
     const QSize fitted = source.size().scaled(canvas.size(), Qt::KeepAspectRatio);
-    { QPainter painter(&canvas); painter.setRenderHint(QPainter::SmoothPixmapTransform); painter.drawImage(QRect(QPoint((1280 - fitted.width()) / 2, (720 - fitted.height()) / 2), fitted), source); }
+    { QPainter painter(&canvas); painter.setRenderHint(QPainter::SmoothPixmapTransform); painter.drawImage(QRect(QPoint((canvas.width() - fitted.width()) / 2, (canvas.height() - fitted.height()) / 2), fitted), source); }
     obs_source_frame frame{};
     frame.data[0] = canvas.bits();
-    frame.linesize[0] = 1280 * 4;
-    frame.width = 1280;
-    frame.height = 720;
+    frame.linesize[0] = static_cast<uint32_t>(canvas.bytesPerLine());
+    frame.width = static_cast<uint32_t>(canvas.width());
+    frame.height = static_cast<uint32_t>(canvas.height());
     frame.format = VIDEO_FORMAT_BGRA;
     frame.timestamp = os_gettime_ns();
     frame.full_range = true;
@@ -215,7 +229,7 @@ QImage renderSource(obs_source_t *source)
 {
         const uint32_t width = obs_source_get_width(source);
         const uint32_t height = obs_source_get_height(source);
-        if (!width || !height || width > 1920 || height > 1920) return {};
+        if (!rtcspec::validFrameSize(width, height)) return {};
         QImage frame(static_cast<int>(width), static_cast<int>(height), QImage::Format_ARGB32);
         obs_enter_graphics();
         if (!render) render = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
@@ -300,13 +314,15 @@ struct Probe {
     obs_output_t *output = nullptr;
     bool scope = false;
     bool outputStarted = false;
+    QSize markerSize;
 };
 Probe startProbe()
 {
     Probe probe;
-    QImage marker(180, 360, QImage::Format_ARGB32); marker.fill(Qt::red);
-    { QPainter painter(&marker); painter.fillRect(90, 0, 90, 360, Qt::blue); }
-    QByteArray bytes; rtcwire::append32(bytes, 180); rtcwire::append32(bytes, 360);
+    probe.markerSize = publishSize.height() > publishSize.width() ? publishSize : QSize(180, 360);
+    QImage marker(probe.markerSize, QImage::Format_ARGB32); marker.fill(Qt::red);
+    { QPainter painter(&marker); painter.fillRect(marker.width() / 2, 0, marker.width() / 2, marker.height(), Qt::blue); }
+    QByteArray bytes; rtcwire::append32(bytes, static_cast<quint32>(marker.width())); rtcwire::append32(bytes, static_cast<quint32>(marker.height()));
     bytes.append(reinterpret_cast<const char *>(marker.constBits()), marker.sizeInBytes());
     inputFrame(bytes);
     probe.source = obs_source_create_private("bili_colive_output_source", "Private scope probe", nullptr);
@@ -316,7 +332,7 @@ Probe startProbe()
     obs_video_info info{}; obs_get_video_info(&info);
     probe.video = obs_view_add2(probe.view, &info);
     auto *settings = obs_data_create();
-    obs_data_set_int(settings, "video_width", 1280); obs_data_set_int(settings, "video_height", 720); obs_data_set_int(settings, "video_fps", 30);
+    obs_data_set_int(settings, "video_width", publishSize.width()); obs_data_set_int(settings, "video_height", publishSize.height()); obs_data_set_int(settings, "video_fps", 30);
     obs_data_set_int(settings, "audio_channels", 2); obs_data_set_int(settings, "audio_samplerate", 48000);
     probe.output = obs_output_create("bilirtc_output", "Private offline capture probe", settings, nullptr);
     obs_data_release(settings);
@@ -329,15 +345,20 @@ Probe startProbe()
 QJsonObject finishProbe(Probe &probe)
 {
     const QImage image = probe.source ? renderSource(probe.source) : QImage{};
-    const bool pixels = !image.isNull() && image.size() == QSize(1280, 720) &&
-        image.pixelColor(100, 360) == QColor(Qt::black) && image.pixelColor(550, 360) == QColor(Qt::red) &&
-        image.pixelColor(730, 360) == QColor(Qt::blue);
+    const QSize fitted = probe.markerSize.scaled(publishSize, Qt::KeepAspectRatio);
+    const bool pixels = !image.isNull() && image.size() == publishSize &&
+        image.pixelColor(publishSize.width() / 2 - fitted.width() / 4, publishSize.height() / 2) == QColor(Qt::red) &&
+        image.pixelColor(publishSize.width() / 2 + fitted.width() / 4, publishSize.height() / 2) == QColor(Qt::blue) &&
+        (fitted.width() == publishSize.width() || image.pixelColor(0, publishSize.height() / 2) == QColor(Qt::black));
+    const bool filled = !image.isNull() && fitted == publishSize && image.pixelColor(0, 0) == QColor(Qt::red) &&
+        image.pixelColor(image.width() - 1, image.height() - 1) == QColor(Qt::blue);
     const auto frames = probe.video ? video_output_get_total_frames(probe.video) : 0;
     const bool active = probe.output && obs_output_active(probe.output);
     if (probe.output) { obs_output_force_stop(probe.output); obs_output_release(probe.output); }
     if (probe.view) { obs_view_remove(probe.view); obs_view_destroy(probe.view); }
     obs_source_release(probe.source);
-    return {{"scope", probe.scope}, {"pixels", pixels}, {"raw_output_started", probe.outputStarted}, {"raw_output_active", active}, {"frames", static_cast<qint64>(frames)}};
+    return {{"scope", probe.scope}, {"pixels", pixels}, {"full_frame", filled}, {"width", image.width()}, {"height", image.height()},
+        {"raw_output_started", probe.outputStarted}, {"raw_output_active", active}, {"frames", static_cast<qint64>(frames)}};
 }
 
 std::mutex workMutex;
@@ -402,7 +423,7 @@ void uiTask(obs_task_t task, void *parameter, bool wait)
     if (QThread::currentThread() == app->thread()) task(parameter);
     else QMetaObject::invokeMethod(app, [=] { task(parameter); }, wait ? Qt::BlockingQueuedConnection : Qt::QueuedConnection);
 }
-void addRemote(const QString &uid)
+void addRemote(const QString &uid, const char *sourceId = "bilirtc_source")
 {
     if (uid.isEmpty() || remotes.size() >= 8) return;
     for (const auto &entry : remotes) if (entry.uid == uid) return;
@@ -414,7 +435,8 @@ void addRemote(const QString &uid)
     obs_data_set_int(settings, "video_index", 0);
     obs_data_set_int(settings, "audio_index", 0);
     obs_data_set_bool(settings, "video_only", true);
-    auto *source = obs_source_create_private("bilirtc_source", "Private remote RTC video", settings);
+    auto *source = obs_source_create_private(sourceId, "Private remote RTC video", settings);
+    if (source) obs_source_update(source, settings);
     obs_data_release(settings);
     if (source) {
         obs_source_inc_showing(source); obs_source_inc_active(source);
@@ -427,6 +449,205 @@ void clearRemotes()
         obs_source_dec_active(remote.source); obs_source_dec_showing(remote.source); obs_source_release(remote.source);
     }
     remotes.clear();
+}
+bool registeredType(bool (*enumerate)(size_t, const char **), const char *wanted)
+{
+    const char *id = nullptr;
+    for (size_t index = 0; enumerate(index, &id); ++index)
+        if (std::strcmp(id, wanted) == 0) return true;
+    return false;
+}
+QJsonObject probeCurrentModule()
+{
+    // This probes the real public OBS entry points without constructing an
+    // undocumented service or attempting a platform connection. Both native
+    // create functions explicitly reject creation before their service exists.
+    const bool sources = registeredType(obs_enum_input_types, "rtc_colive_source") &&
+        registeredType(obs_enum_input_types, "rtc_voice_link_source");
+    const bool output = registeredType(obs_enum_output_types, "rtc_sp_colive_output");
+    const bool encoder = registeredType(obs_enum_encoder_types, "rtc_colive_aenc");
+    auto *settings = obs_data_create();
+    obs_data_set_int(settings, "uid", 2);
+    obs_data_set_bool(settings, "video_only", true);
+    auto *remote = obs_source_create_private("rtc_colive_source", "Native pre-service probe", settings);
+    obs_data_release(settings);
+    obs_source_release(remote);
+    return {{"module_loaded", true}, {"sdk_loaded", true}, {"sdk_initialized", false}, {"join_attempted", false},
+        {"source_registered", sources}, {"output_registered", output}, {"encoder_registered", encoder},
+        {"native_service_required", true}, {"native_media_verified", false}};
+}
+struct NativeRawProbe {
+    void *media = nullptr;
+    obs_source_t *source = nullptr;
+    std::atomic_uint64_t frames = 0;
+};
+void nativeRawProbe(void *parameter, video_data *data)
+{
+    auto &probe = *static_cast<NativeRawProbe *>(parameter);
+    nativecolive::dispatchI420(probe.media, data, static_cast<uint32_t>(publishSize.width()), static_cast<uint32_t>(publishSize.height()));
+    // Controlled ingress at the public OBS source-frame boundary. This tests
+    // the native source's OBS frame path; it does not claim SDK remote decode.
+    obs_source_frame frame{};
+    for (size_t index = 0; index < 3; ++index) { frame.data[index] = data->data[index]; frame.linesize[index] = data->linesize[index]; }
+    frame.width = static_cast<uint32_t>(publishSize.width()); frame.height = static_cast<uint32_t>(publishSize.height());
+    frame.format = VIDEO_FORMAT_I420; frame.timestamp = data->timestamp; frame.full_range = false;
+    video_format_get_parameters(VIDEO_CS_709, VIDEO_RANGE_PARTIAL, frame.color_matrix, frame.color_range_min, frame.color_range_max);
+    obs_source_output_video(probe.source, &frame);
+    ++probe.frames;
+}
+void inspectNativeInput(QCoreApplication *app, obs_source_t *source)
+{
+    while (!stopping) {
+        QJsonObject command;
+        { std::unique_lock lock(workMutex); workReady.wait(lock, [] { return !work.empty(); }); command = std::move(work.front()); work.pop_front(); }
+        const auto operation = command.value("op").toString();
+        if (operation == "stop") break;
+        if (operation == "probe-frame") {
+            QMetaObject::invokeMethod(app, [source] {
+                const QImage frame = renderSource(source);
+                if (!frame.isNull()) {
+                    QByteArray payload; rtcwire::append32(payload, 1); payload.append('2');
+                    rtcwire::append32(payload, static_cast<quint32>(frame.width())); rtcwire::append32(payload, static_cast<quint32>(frame.height()));
+                    payload.append(reinterpret_cast<const char *>(frame.constBits()), frame.sizeInBytes()); writePacket(rtcwire::packet(rtcwire::Video, payload));
+                } else send({{"event", "probe-frame-pending"}});
+            }, Qt::BlockingQueuedConnection);
+        } else if (operation == "probe-peer") {
+            send({{"event", "probe-peer"}, {"accepted", acceptPeer("OnUserJoined", command.value("uid").toString())}});
+        } else if (operation != "peer-present") { fail(QStringLiteral("离线媒体自检不接受入会命令")); break; }
+    }
+    stopping = true;
+    QMetaObject::invokeMethod(app, [app] { app->quit(); }, Qt::QueuedConnection);
+}
+struct NativePublishCapture {
+    void *media = nullptr;
+    const nativecolive::NativeListener *listener = nullptr;
+    bool attached = false;
+};
+void nativeRawPublish(void *parameter, video_data *data)
+{
+    auto &capture = *static_cast<NativePublishCapture *>(parameter);
+    if (!publishing || feedRevoked || !capture.listener || capture.listener->revoked()) return;
+    nativecolive::dispatchI420(capture.media, data, static_cast<uint32_t>(publishSize.width()), static_cast<uint32_t>(publishSize.height()));
+}
+void startNativeCapture(NativePublishCapture &capture)
+{
+    obs_set_output_source(0, obs_scene_get_source(inputScene));
+    video_scale_info conversion{}; conversion.format = VIDEO_FORMAT_I420;
+    conversion.colorspace = VIDEO_CS_709; conversion.range = VIDEO_RANGE_PARTIAL;
+    conversion.width = static_cast<uint32_t>(publishSize.width()); conversion.height = static_cast<uint32_t>(publishSize.height());
+    obs_add_raw_video_callback(&conversion, nativeRawPublish, &capture);
+    capture.attached = true;
+}
+void stopNativeCapture(NativePublishCapture &capture)
+{
+    publishing = false;
+    if (capture.attached) obs_remove_raw_video_callback(nativeRawPublish, &capture);
+    capture.attached = false;
+    obs_set_output_source(0, nullptr);
+}
+void nativeWorker(QCoreApplication *app, HMODULE module)
+{
+    nativecolive::NativeListener listener;
+    nativecolive::Shared service, media;
+    std::unique_ptr<nativecolive::NativeCommands> commands;
+    NativePublishCapture capture;
+    RtcPeerState peer;
+    bool initialized = false, connectAttempted = false, advertisedVideo = false;
+    uint64_t peerUid = 0;
+    int subscribeAttempts = 0;
+    auto nextSubscribe = std::chrono::steady_clock::time_point{};
+    const std::string trace = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    auto clearRemoteVideo = [&] {
+        peer.hasVideo = false; peer.subscribed = false; subscribeAttempts = 0; nextSubscribe = {};
+        QMetaObject::invokeMethod(app, [] { clearRemotes(); }, Qt::BlockingQueuedConnection);
+        send({{"event", "peer-video-off"}, {"uid", expectedUid}});
+    };
+    auto advance = [&] {
+        if (feedRevoked || listener.revoked()) return false;
+        if (peer.needsPublish()) {
+            if (!commands->publishVideo(publishSize.width(), publishSize.height(), trace).succeeded()) {
+                fail(QStringLiteral("平台 RTC 视频发布失败")); return false;
+            }
+            if (feedRevoked || listener.revoked()) return false;
+            peer.published = true; publishing = true;
+            send({{"event", "connected"}});
+        }
+        if (peer.needsSubscribe() && std::chrono::steady_clock::now() >= nextSubscribe) {
+            if (!commands->subscribeVideo(peerUid, trace).succeeded()) {
+                nextSubscribe = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                if (++subscribeAttempts >= 10) { fail(QStringLiteral("平台 RTC 视频订阅失败")); return false; }
+            } else {
+                if (feedRevoked || listener.revoked()) return false;
+                peer.subscribed = true; subscribeAttempts = 0;
+                const QString uid = expectedUid;
+                QMetaObject::invokeMethod(app, [uid] { addRemote(uid, "rtc_colive_source"); }, Qt::BlockingQueuedConnection);
+            }
+        }
+        return true;
+    };
+    while (!stopping) {
+        if (initialized) {
+            if (listener.revoked()) { fail(QStringLiteral("RTC 频道成员或连接已变更，一对一视频已停止")); break; }
+            for (const auto &event : listener.takeEvents()) {
+                if (event.uid && event.uid != peerUid) continue; // local SDK events never admit a remote peer.
+                switch (event.kind) {
+                case nativecolive::ListenerEventKind::UserJoined: peer.present = true; break;
+                case nativecolive::ListenerEventKind::UserPublished:
+                    peer.present = true; advertisedVideo = event.hasVideo(); peer.hasVideo = advertisedVideo;
+                    if (!peer.hasVideo) clearRemoteVideo();
+                    break;
+                case nativecolive::ListenerEventKind::UserUnpublished: advertisedVideo = false; clearRemoteVideo(); break;
+                case nativecolive::ListenerEventKind::UserVideoMute:
+                    if (event.flag) clearRemoteVideo(); else peer.hasVideo = advertisedVideo;
+                    break;
+                default: break; // terminal callbacks revoke the per-frame gate synchronously.
+                }
+            }
+            if (!advance()) break;
+        }
+        QJsonObject command;
+        {
+            std::unique_lock lock(workMutex);
+            workReady.wait_for(lock, std::chrono::milliseconds(50), [] { return !work.empty(); });
+            if (!work.empty()) { command = std::move(work.front()); work.pop_front(); }
+        }
+        const QString operation = command.value("op").toString();
+        if (operation == "stop") break;
+        if (operation.isEmpty() || operation == "heartbeat") continue;
+        if (operation != "start" || initialized) { fail(QStringLiteral("RTC 辅助进程收到无效的会话命令")); break; }
+        const auto grant = command.value("join").toObject();
+        bool uidOk = false, peerOk = false;
+        const auto uid = grant.value("uid").toString().toULongLong(&uidOk);
+        peerUid = grant.value("expected_peer_uid").toString().toULongLong(&peerOk);
+        const auto channel = grant.value("rtc_channel_id").toString().toStdString();
+        const auto token = grant.value("join_token").toString().toStdString();
+        if (!uidOk || !peerOk || !uid || !peerUid || uid == peerUid || channel.empty() || token.empty() ||
+            !listener.configurePeers(uid, peerUid)) { fail(QStringLiteral("RTC JOIN 缺少平台凭据或指定对端")); break; }
+        { std::lock_guard lock(membershipMutex); localUid = QString::number(uid); expectedUid = QString::number(peerUid); }
+        nativecolive::Shared listenerArgument; listener.cloneForFactory(listenerArgument);
+        if (!nativecolive::initialize(module, service, listenerArgument, token.c_str()) || !nativeSdkInitialized || !nativecolive::getMedia(module, media) ||
+            !nativecolive::configureBitrate(media.object)) {
+            fail(QStringLiteral("官方 RTC 初始化失败")); break;
+        }
+        initialized = true;
+        commands = std::make_unique<nativecolive::NativeCommands>(service.object);
+        { std::lock_guard lock(nativeCommandMutex); activeNativeCommands = commands.get(); }
+        if (feedRevoked || listener.revoked()) break;
+        capture.media = media.object; capture.listener = &listener;
+        QMetaObject::invokeMethod(app, [&] { startNativeCapture(capture); }, Qt::BlockingQueuedConnection);
+        connectAttempted = true;
+        const auto connectResult = commands->connect(uid, channel, token, trace, nativecolive::VideoConnectType, nativecolive::VideoReportType);
+        if (!connectResult.succeeded()) { fail(QStringLiteral("平台 RTC 连接失败")); break; }
+        if (!commands->join(trace).succeeded()) { fail(QStringLiteral("平台 RTC 入会失败")); break; }
+        peer.joined = true;
+    }
+    stopFeed(); listener.stop();
+    QMetaObject::invokeMethod(app, [&] { stopNativeCapture(capture); clearRemotes(); }, Qt::BlockingQueuedConnection);
+    if (commands && connectAttempted) commands->leave(trace);
+    { std::lock_guard lock(nativeCommandMutex); activeNativeCommands = nullptr; }
+    commands.reset(); media.reset(); service.reset();
+    stopping = true;
+    QMetaObject::invokeMethod(app, [app] { app->quit(); }, Qt::QueuedConnection);
 }
 void worker(QCoreApplication *app, bool selfTest, bool ipcTest)
 {
@@ -556,13 +777,32 @@ int main(int argc, char **argv)
     if (runtimeArg < 0 || runtimeArg + 1 >= args.size() || obsArg < 0 || obsArg + 1 >= args.size()) return 2;
     const QString runtime = args.at(runtimeArg + 1);
     const QString obsRoot = args.at(obsArg + 1);
+    const int widthArg = args.indexOf("--publish-width");
+    const int heightArg = args.indexOf("--publish-height");
+    if (widthArg >= 0 || heightArg >= 0) {
+        if (widthArg < 0 || heightArg < 0 || widthArg + 1 >= args.size() || heightArg + 1 >= args.size()) return 2;
+        bool widthOk = false, heightOk = false;
+        publishSize = QSize(args.at(widthArg + 1).toInt(&widthOk), args.at(heightArg + 1).toInt(&heightOk));
+        if (!widthOk || !heightOk || !rtcspec::validPublishSize(publishSize)) { fail(QStringLiteral("平台 RTC 视频尺寸无效")); return 2; }
+    }
     const bool ipcTest = args.contains("--self-test-ipc");
     const bool selfTest = args.contains("--self-test") || ipcTest;
-    const bool compatible = digestMatches(runtime + "/obs-bilirtc/obs-bilirtc.dll", "89b91ea41ff83edacbe630dedd4818bb29cd42e5cbed2495c8b1883e2da50f70") &&
-        digestMatches(runtime + "/plugins/bilibili-rtc.dll", "be25dd3449977e49c0d84fba8f744611570d7692cd17c48988767a69d0b229ca");
-    if (!compatible) { fail(QStringLiteral("官方 RTC 模块与引擎的文件校验不匹配")); return 7; }
+    rtcruntime::Description description;
+    const bool identified = rtcruntime::identify(runtime, &description);
+    const bool currentRuntime = identified && description.backend == rtcruntime::Backend::Colive815;
+    const bool nativeIpcProbe = args.contains("--probe-native-ipc");
+    const bool nativeProbe = args.contains("--probe-native-init") || nativeIpcProbe || (currentRuntime && selfTest && !ipcTest);
+    const bool moduleProbe = args.contains("--probe-module") || nativeProbe;
+    const bool compatible = identified && (moduleProbe ? currentRuntime :
+        description.backend == rtcruntime::Backend::ObsVendor092 || (currentRuntime && !ipcTest));
+    if (!compatible) {
+        fail(identified && description.backend == rtcruntime::Backend::Colive815 && !moduleProbe ?
+            QStringLiteral("RTC 自检参数与当前组件类型不匹配") :
+            QStringLiteral("官方 RTC 模块与引擎的文件校验不匹配"));
+        return 7;
+    }
     base_set_log_handler(discardLog, nullptr);
-    if (selfTest) base_set_log_handler(testLog, nullptr);
+    if (selfTest || moduleProbe) base_set_log_handler(testLog, nullptr);
     if (!obs_startup("en-US", nullptr, nullptr)) { fail("无法启动隔离 RTC 媒体进程"); return 3; }
     obs_set_ui_task_handler(uiTask);
     const auto dataPath = QDir::fromNativeSeparators(obsRoot + "/data/libobs/").toUtf8();
@@ -572,37 +812,121 @@ int main(int argc, char **argv)
     const auto graphics = QDir::toNativeSeparators(obsRoot + "/bin/64bit/libobs-d3d11.dll").toUtf8();
     obs_video_info video{};
     video.graphics_module = graphics.constData(); video.fps_num = 30; video.fps_den = 1;
-    video.base_width = 1280; video.base_height = 720; video.output_width = 1280; video.output_height = 720;
+    video.base_width = video.output_width = static_cast<uint32_t>(publishSize.width());
+    video.base_height = video.output_height = static_cast<uint32_t>(publishSize.height());
     video.output_format = VIDEO_FORMAT_NV12; video.colorspace = VIDEO_CS_709; video.range = VIDEO_RANGE_PARTIAL;
     video.gpu_conversion = true; video.scale_type = OBS_SCALE_BICUBIC;
     const int videoResult = obs_reset_video(&video);
     if (videoResult != OBS_VIDEO_SUCCESS) { fail(QStringLiteral("隔离 RTC 图形设备初始化失败（%1）").arg(videoResult)); obs_shutdown(); return 4; }
-    initializeVendorApi();
+    if (!currentRuntime) initializeVendorApi();
     registerInput();
     const auto pluginDir = QDir::toNativeSeparators(runtime + "/plugins").toStdWString();
     AddDllDirectory(pluginDir.c_str());
-    const auto enginePath = QDir::toNativeSeparators(runtime + "/plugins/bilibili-rtc.dll").toStdWString();
+    const auto enginePath = QDir::toNativeSeparators(description.enginePath).toStdWString();
     HMODULE engine = LoadLibraryExW(enginePath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!engine) { fail("无法加载配套的官方 RTC 引擎"); obs_shutdown(); return 5; }
+    HMODULE curl = nullptr;
+    if (currentRuntime) {
+        const auto curlPath = QDir::toNativeSeparators(runtime + "/libcurl.dll").toStdWString();
+        curl = LoadLibraryExW(curlPath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!curl) { fail("无法加载配套的官方 RTC 网络运行库"); obs_shutdown(); FreeLibrary(engine); return 5; }
+    }
     obs_module_t *module = nullptr;
-    const auto modulePath = QDir::toNativeSeparators(runtime + "/obs-bilirtc/obs-bilirtc.dll").toUtf8();
-    const auto moduleData = QDir::toNativeSeparators(runtime + "/data/obs-plugins/obs-bilirtc").toUtf8();
+    const auto modulePath = QDir::toNativeSeparators(description.modulePath).toUtf8();
+    const auto moduleData = QDir::toNativeSeparators(runtime + (currentRuntime ? "/data/plugins/rtc-colive" : "/data/obs-plugins/obs-bilirtc")).toUtf8();
     if (obs_open_module(&module, modulePath.constData(), moduleData.constData()) != MODULE_SUCCESS || !obs_init_module(module)) {
-        fail("无法加载官方 obs-bilirtc 0.9.2.2 模块"); obs_shutdown(); FreeLibrary(engine); return 6;
+        fail("无法加载配套的官方 RTC OBS 模块"); obs_shutdown(); FreeLibrary(engine); if (curl) FreeLibrary(curl); return 6;
     }
     inputSource = obs_source_create_private("livehime_private_rtc_input", "Private cropped input", nullptr);
-    inputScene = obs_scene_create("Private RTC input scene");
+    inputScene = obs_scene_create_private("Private RTC input scene");
     obs_scene_add(inputScene, inputSource);
     obs_frontend_set_current_scene(obs_scene_get_source(inputScene));
-    QImage initial(1280, 720, QImage::Format_ARGB32); initial.fill(Qt::black);
-    QByteArray initialData; rtcwire::append32(initialData, 1280); rtcwire::append32(initialData, 720);
+    QImage initial(publishSize, QImage::Format_ARGB32); initial.fill(Qt::black);
+    QByteArray initialData; rtcwire::append32(initialData, static_cast<quint32>(publishSize.width())); rtcwire::append32(initialData, static_cast<quint32>(publishSize.height()));
     initialData.append(reinterpret_cast<const char *>(initial.constBits()), initial.sizeInBytes());
     inputFrame(initialData);
-    livehime_rtc_frontend_event(OBS_FRONTEND_EVENT_FINISHED_LOADING);
-    { std::lock_guard lock(vendorMutex); if (!vendorCallback.callback) { fail("官方 RTC 模块未注册媒体接口"); return 7; } }
-    send({{"event", "ready"}, {"runtime", "obs-bilirtc 0.9.2.2 / BiliRTC 2.2.12.0"}});
+    if (moduleProbe) {
+        auto result = probeCurrentModule();
+        nativecolive::NativeListener nativeListener;
+        nativecolive::Shared nativeService;
+        nativecolive::Shared nativeMedia;
+        bool nativeReady = false;
+        obs_source_t *nativeSource = nullptr;
+        if (nativeProbe) {
+            const auto moduleHandle = GetModuleHandleW(QDir::toNativeSeparators(description.modulePath).toStdWString().c_str());
+            nativecolive::Shared listenerArgument;
+            nativeListener.configurePeers(1, 2); nativeListener.cloneForFactory(listenerArgument);
+            nativeReady = nativecolive::initializeOffline(moduleHandle, nativeService, listenerArgument) && nativeSdkInitialized.load();
+            result["sdk_initialized"] = nativeReady;
+            send({{"event", "native-initialized"}, {"sdk_initialized", nativeReady}});
+            if (nativeReady) {
+                auto *settings = obs_data_create(); obs_data_set_int(settings, "uid", 2); obs_data_set_bool(settings, "video_only", true);
+                obs_data_set_int(settings, "video_index", 0); obs_data_set_int(settings, "audio_index", 0);
+                nativeSource = obs_source_create_private("rtc_colive_source", "Native offline source input", settings);
+                if (nativeSource) obs_source_update(nativeSource, settings);
+                obs_data_release(settings);
+                result["native_source_created"] = nativeSource != nullptr;
+                if (nativeSource && nativecolive::getMedia(moduleHandle, nativeMedia) && nativecolive::configureBitrate(nativeMedia.object)) {
+                    result["bitrate_configured"] = true;
+                    QImage marker(publishSize, QImage::Format_ARGB32); marker.fill(Qt::red);
+                    { QPainter painter(&marker); painter.fillRect(marker.width() / 2, 0, marker.width() / 2, marker.height(), Qt::blue); }
+                    QByteArray markerData; rtcwire::append32(markerData, static_cast<quint32>(marker.width())); rtcwire::append32(markerData, static_cast<quint32>(marker.height()));
+                    markerData.append(reinterpret_cast<const char *>(marker.constBits()), marker.sizeInBytes()); inputFrame(markerData);
+                    // This process owns its entire libobs output. Its sole
+                    // channel is the cropped private input, never a composite.
+                    obs_set_output_source(0, obs_scene_get_source(inputScene));
+                    auto *actual = obs_get_output_source(0);
+                    result["private_input_scope"] = actual == obs_scene_get_source(inputScene); obs_source_release(actual);
+                    NativeRawProbe probe; probe.media = nativeMedia.object; probe.source = nativeSource;
+                    video_scale_info conversion{}; conversion.format = VIDEO_FORMAT_I420; conversion.colorspace = VIDEO_CS_709;
+                    conversion.range = VIDEO_RANGE_PARTIAL; conversion.width = static_cast<uint32_t>(publishSize.width()); conversion.height = static_cast<uint32_t>(publishSize.height());
+                    obs_add_raw_video_callback(&conversion, nativeRawProbe, &probe);
+                    if (nativeIpcProbe) {
+                        { std::lock_guard lock(membershipMutex); localUid = "1"; expectedUid = "2"; }
+                        std::thread inspector(inspectNativeInput, &app, nativeSource);
+                        std::thread input(readInput, &app);
+                        send({{"event", "offline-ready"}, {"sdk_initialized", true}, {"join_attempted", false}});
+                        app.exec(); inspector.join(); CancelSynchronousIo(input.native_handle()); input.join();
+                    } else { QTimer::singleShot(350, &app, &QCoreApplication::quit); app.exec(); }
+                    obs_remove_raw_video_callback(nativeRawProbe, &probe);
+                    obs_set_output_source(0, nullptr);
+                    const QImage image = renderSource(nativeSource);
+                    const QColor left = image.isNull() ? QColor{} : image.pixelColor(0, 0);
+                    const QColor right = image.isNull() ? QColor{} : image.pixelColor(image.width() - 1, image.height() - 1);
+                    result["native_source_frame_readback"] = image.size() == publishSize &&
+                        (nativeIpcProbe || (left.red() > 240 && left.blue() < 16 && right.blue() > 240 && right.red() < 16));
+                    result["native_media_callback_frames"] = static_cast<qint64>(probe.frames.load());
+                    result["source_frame_origin"] = "offline-obs-i420-source-input";
+                    result["width"] = image.width(); result["height"] = image.height();
+                }
+            }
+        }
+        send({{"event", "module-probe"}, {"package_version", description.packageVersion}, {"sdk_version", description.sdkVersion}, {"stages", result}});
+        if (selfTest) send({{"event", "self-test"}, {"backend", "native-colive-8.15"}, {"initialize", QJsonObject{{"status", nativeReady ? 0 : 1}}},
+            {"media", QJsonObject{{"scope", result.value("private_input_scope")}, {"pixels", result.value("native_source_frame_readback")},
+                {"native_i420_input", result.value("native_media_callback_frames").toInteger() > 0}, {"bitrate_configured", result.value("bitrate_configured")},
+                {"capture_frames", result.value("native_media_callback_frames")}}}});
+        obs_source_release(nativeSource);
+        obs_enter_graphics(); gs_stagesurface_destroy(stage); gs_texrender_destroy(render); obs_leave_graphics();
+        nativeListener.stop(); nativeMedia.reset(); nativeService.reset();
+        livehime_rtc_frontend_clear();
+        obs_scene_release(inputScene); obs_source_release(inputSource);
+        obs_shutdown(); FreeLibrary(engine); if (curl) FreeLibrary(curl);
+        send({{"event", "stopped"}});
+        if (nativeIpcProbe) return nativeReady ? 0 : 9;
+        if (nativeProbe) return nativeReady && result.value("native_source_frame_readback").toBool() && result.value("native_media_callback_frames").toInteger() > 0 ? 0 : 9;
+        return result.value("source_registered").toBool() &&
+            result.value("encoder_registered").toBool() && result.value("native_service_required").toBool() ? 0 : 8;
+    }
+    if (!currentRuntime) {
+        livehime_rtc_frontend_event(OBS_FRONTEND_EVENT_FINISHED_LOADING);
+        std::lock_guard lock(vendorMutex); if (!vendorCallback.callback) { fail("官方 RTC 模块未注册媒体接口"); return 7; }
+    }
+    send({{"event", "ready"}, {"runtime", currentRuntime ? "rtc-colive 8.15 / BiliRTC 2.7.10.65" : "obs-bilirtc 0.9.2.2 / BiliRTC 2.2.12.0"}});
     QTimer frames; QObject::connect(&frames, &QTimer::timeout, &app, captureRemotes); frames.start(33);
-    std::thread apiThread(worker, &app, selfTest, ipcTest);
+    std::thread apiThread;
+    if (currentRuntime) apiThread = std::thread(nativeWorker, &app, GetModuleHandleW(QDir::toNativeSeparators(description.modulePath).toStdWString().c_str()));
+    else apiThread = std::thread(worker, &app, selfTest, ipcTest);
     std::thread inputThread;
     if (!selfTest || ipcTest) inputThread = std::thread(readInput, &app);
     app.exec();
@@ -615,8 +939,9 @@ int main(int argc, char **argv)
     livehime_rtc_frontend_clear();
     obs_scene_release(inputScene); obs_source_release(inputSource);
     obs_shutdown();
-    proc_handler_destroy(websocketPh);
+    if (websocketPh) proc_handler_destroy(websocketPh);
     FreeLibrary(engine);
+    if (curl) FreeLibrary(curl);
     send({{"event", "stopped"}});
     return 0;
 }

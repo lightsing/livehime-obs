@@ -40,6 +40,7 @@ signals:
     // Original 8.15 UNIVERSAL_INTERACT_JOIN data, including rtc_channel_id,
     // uid and join_token. Never format or log this payload.
     void joinGranted(const QJsonObject &data);
+    void captureFormatChanged(const QJsonObject &streamControl);
     void leaveRequested();
     void problem(const PluginIssue &issue);
 private:

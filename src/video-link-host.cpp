@@ -5,7 +5,12 @@
 #include "video-link-media.hpp"
 #include "video-link-rtc.hpp"
 #include "video-link-session.hpp"
+#include "video-link-friends.hpp"
 #include "video-link-window.hpp"
+#include "video-link-runtime-acquisition.hpp"
+#include "rtc-host/runtime-manifest.hpp"
+#include <QDir>
+#include <QSettings>
 #include <QImage>
 #include <QMutex>
 #include <QMutexLocker>
@@ -38,6 +43,20 @@ VideoLinkHost::VideoLinkHost(LiveController *controller, RoomRealtime *realtime,
         }
         controller_->client()->videoLink(command, std::move(done));
     }, this);
+    friends_ = new VideoLinkFriends([this](const QString &cursor, Callback<QJsonObject> done) {
+        if (!friendReadAllowed()) { done(ApiError{ApiError::Kind::Authentication, QStringLiteral("请确认当前账号和直播间。")}); return; }
+        const auto account = controller_->accountEpoch();
+        const auto uid = controller_->user().uid, room = controller_->room().roomId;
+        const QPointer<VideoLinkHost> self(this);
+        controller_->client()->videoLinkFriends(uid, room, cursor, [self, account, uid, room, done = std::move(done)](Result<QJsonObject> result) mutable {
+            if (!self) return;
+            if (!self->friendReadAllowed() || self->controller_->accountEpoch() != account ||
+                self->controller_->user().uid != uid || self->controller_->room().roomId != room) {
+                done(ApiError{ApiError::Kind::Authentication, QStringLiteral("账号或直播间已改变，请重新读取好友主播。")}); return;
+            }
+            done(std::move(result));
+        });
+    }, this);
     connect(controller, &LiveController::changed, this, [this] { sync(); });
     connect(VideoLinkRtc::availabilityMonitor(), &VideoLinkRtc::availabilityChanged, this, [this] { sync(); });
     connect(controller, &LiveController::roomChanged, this, [this] { sync(); });
@@ -47,7 +66,18 @@ VideoLinkHost::VideoLinkHost(LiveController *controller, RoomRealtime *realtime,
     if (reports) connect(session_, &VideoLinkSession::problem, reports, &ErrorReports::report);
     connect(session_, &VideoLinkSession::joinGranted, this, [this](const QJsonObject &data) { startMedia(data); });
     connect(session_, &VideoLinkSession::leaveRequested, this, [this] { stopMedia(); });
+    connect(session_, &VideoLinkSession::captureFormatChanged, this, [this](const QJsonObject &control) {
+        streamControl_ = control; updateCaptureFormat();
+    });
     connect(session_, &VideoLinkSession::changed, this, [this] {
+        updateFriendContext();
+        if (captureContext_ != session_->contextVersion()) {
+            captureContext_ = session_->contextVersion(); streamControl_ = {}; updateCaptureFormat();
+        }
+        if (!session_->busy() && !pendingRuntime_.isEmpty() && !manualRuntime_) {
+            const auto root = pendingRuntime_; pendingRuntime_.clear(); runtimeDetails_ = pendingRuntimeDetails_;
+            pendingRuntimeDetails_.clear(); VideoLinkRtc::setRuntimeDirectory(root);
+        }
         if (session_->phase() == VideoLinkSession::Phase::Incoming && realtime_ && realtime_->classicPkUnlocked()) {
             ensureWindow();
             // Incoming requests become visible; microphone/capture remain idle
@@ -63,6 +93,8 @@ VideoLinkHost::VideoLinkHost(LiveController *controller, RoomRealtime *realtime,
 }
 VideoLinkHost::~VideoLinkHost()
 {
+    closing_ = true;
+    delete acquisition_; acquisition_ = nullptr;
     stopMedia();
     disconnect(VideoLinkRtc::availabilityMonitor(), nullptr, this, nullptr);
     VideoLinkRtc::shutdown();
@@ -74,19 +106,43 @@ void VideoLinkHost::sync()
                        controller_->roomMatchesAccount();
     const auto room = valid && controller_->hasRemoteSession() ? controller_->room().roomId : 0;
     QString reason;
-    const bool provider = VideoLinkRtc::available(&reason);
-    if (window_) window_->setTransportStatus(provider, reason);
+    const bool unlocked = realtime_ && realtime_->classicPkUnlocked();
+    const bool provider = unlocked && VideoLinkRtc::available(&reason);
+    if (window_) {
+        if (!provider && acquisition_ && !acquisition_->status().isEmpty()) reason = acquisition_->status();
+        if (provider && rtc_ && captureFormat_.pendingChange())
+            reason = QStringLiteral("平台视频规格已更新；本次继续使用已确认的输出尺寸，重新连线后应用新规格。");
+        window_->setTransportStatus(provider, reason);
+        window_->setRuntimeDetails(runtimeDetails_);
+    }
     session_->setContext(controller_ ? controller_->accountEpoch() : 0, valid ? controller_->user().uid : 0, room,
         room && provider && controller_->state() != LiveController::State::Stopping);
+    updateFriendContext();
+}
+bool VideoLinkHost::friendReadAllowed() const
+{
+    return controller_ && realtime_ && realtime_->classicPkUnlocked() && controller_->authenticated() &&
+        controller_->roomMatchesAccount() && controller_->hasRemoteSession() &&
+        controller_->state() != LiveController::State::Stopping && session_ && !session_->busy();
+}
+void VideoLinkHost::updateFriendContext()
+{
+    if (friends_) friends_->setContext(controller_ ? controller_->accountEpoch() : 0,
+        controller_ ? controller_->user().uid : 0, controller_ ? controller_->room().roomId : 0, friendReadAllowed());
 }
 void VideoLinkHost::ensureWindow()
 {
     if (window_ || !realtime_ || !realtime_->classicPkUnlocked()) return;
     window_ = new VideoLinkWindow(session_, parentWindow_);
-    connect(window_, &VideoLinkWindow::runtimeDirectorySelected, this, [this](const QString &directory) {
+    window_->setFriendsModel(friends_);
+    QSettings preference(QStringLiteral("Livehime OBS"), QStringLiteral("RTC"));
+    const auto configured = preference.value("runtimeDirectory").toString();
+    const auto automaticCache = controller_ ? QDir(controller_->storageDirectory()).filePath("rtc-cache") : QString{};
+    manualRuntime_ = !qEnvironmentVariableIsEmpty("LIVEHIME_RTC_RUNTIME_ROOT") ||
+        (!configured.isEmpty() && !automaticCache.isEmpty() && !QDir::fromNativeSeparators(configured).startsWith(QDir::fromNativeSeparators(automaticCache) + '/'));
+    connect(window_, &VideoLinkWindow::runtimeSetupRequested, this, [this] {
         if (session_->busy()) return;
-        VideoLinkRtc::setRuntimeDirectory(directory);
-        sync();
+        manualRuntime_ = false; prepareRuntime();
     });
     connect(window_, &VideoLinkWindow::cropChanged, this, [this](QRectF crop) {
         if (!validCrop(crop)) {
@@ -107,7 +163,9 @@ void VideoLinkHost::ensureWindow()
         const auto epoch = session_->contextVersion();
         const QPointer<VideoLinkWindow> target(window_);
         const bool requested = media_->requestPreview(this, [this, target, epoch](QImage frame) {
-            if (target && target->isVisible() && epoch == session_->contextVersion()) target->setProgramPreview(frame);
+            if (target && target->isVisible() && epoch == session_->contextVersion()) {
+                target->setProgramPreview(frame); updateCaptureFormat();
+            }
         });
         if (!requested && target && epoch == session_->contextVersion()) {
             const auto detail = media_->lastError();
@@ -115,6 +173,50 @@ void VideoLinkHost::ensureWindow()
         }
     });
     sync();
+    QTimer::singleShot(0, this, [this] { prepareRuntime(); });
+}
+void VideoLinkHost::prepareRuntime()
+{
+    if (!window_ || !controller_ || !realtime_ || !realtime_->classicPkUnlocked() || session_->busy() || manualRuntime_) return;
+    if (!acquisition_) {
+        VideoLinkRuntimeAcquisition::Options options;
+        options.cacheDirectory = QDir(controller_->storageDirectory()).filePath("rtc-cache");
+        options.runtimeFiles = rtcruntime::relativeFiles();
+        options.validateRuntime = [](const QString &root, QString *reason, QString *version) { return VideoLinkRtc::supportedRuntime(root, reason, version); };
+        acquisition_ = new VideoLinkRuntimeAcquisition(std::move(options), this);
+        connect(acquisition_, &VideoLinkRuntimeAcquisition::changed, this, [this] { sync(); });
+        connect(acquisition_, &VideoLinkRuntimeAcquisition::ready, this, [this](const QString &root, const QString &version, bool latest) {
+            const auto details = latest ? QStringLiteral("当前组件：官网直播姬 %1。").arg(version) :
+                QStringLiteral("当前组件：直播姬 %1（已验证缓存/兼容组件）。").arg(version);
+            const auto completedDetails = !latest && acquisition_ && !acquisition_->busy() ? details + '\n' + acquisition_->status() : details;
+            if (!manualRuntime_ && qEnvironmentVariableIsEmpty("LIVEHIME_RTC_RUNTIME_ROOT")) {
+                if (session_->busy()) { pendingRuntime_ = root; pendingRuntimeDetails_ = completedDetails; }
+                else { runtimeDetails_ = completedDetails; VideoLinkRtc::setRuntimeDirectory(root); }
+            } else runtimeDetails_ = QStringLiteral("已准备已验证组件 %1；当前仍使用手动指定的目录。").arg(version);
+            sync();
+        });
+        connect(acquisition_, &VideoLinkRuntimeAcquisition::failed, this, [this](const QString &reason) {
+            if (!runtimeDetails_.isEmpty()) runtimeDetails_ += '\n' + reason;
+            sync();
+        });
+    }
+    acquisition_->start();
+}
+QSize VideoLinkHost::publishSize() const
+{
+    return captureFormat_.requested();
+}
+void VideoLinkHost::updateCaptureFormat()
+{
+    captureFormat_.request(window_ ? window_->programSize() : QSize{}, streamControl_);
+    const auto size = publishSize();
+    if (window_) window_->setCaptureAspectRatio(captureFormat_.effective());
+    if (rtc_) {
+        if (window_ && captureFormat_.pendingChange())
+            window_->setTransportStatus(true, QStringLiteral("平台视频规格已更新；本次继续使用已确认的输出尺寸，重新连线后应用新规格。"));
+        return;
+    }
+    if (media_) media_->setCaptureFormat(size, 30);
 }
 void VideoLinkHost::show()
 {
@@ -131,10 +233,12 @@ void VideoLinkHost::stopMedia()
     if (frames_) { QMutexLocker lock(&frames_->mutex); frames_->active = false; frames_->latest = {}; }
     if (media_) media_->stop();
     media_.reset(); frames_.reset();
+    captureFormat_.release();
     if (rtc_) {
         auto *rtc = rtc_.data(); rtc_.clear();
         rtc->disconnect(this); rtc->stop(); rtc->deleteLater();
     }
+    if (!closing_) updateCaptureFormat();
 }
 void VideoLinkHost::failed(const QString &reason, bool trustedLocal)
 {
@@ -152,6 +256,8 @@ void VideoLinkHost::startMedia(const QJsonObject &grant)
         failed({}); return;
     }
     stopMedia();
+    updateCaptureFormat();
+    const auto format = captureFormat_.freeze();
     const auto run = run_, epoch = session_->contextVersion();
     const auto ownUid = controller_->user().uid, peerUid = session_->peerUid();
     auto current = [this, run, epoch, ownUid] {
@@ -167,6 +273,7 @@ void VideoLinkHost::startMedia(const QJsonObject &grant)
         if (!media_) media_ = std::make_unique<VideoLinkMedia>();
         const auto crop = window_ ? window_->selectedCrop() : QRectF{};
         if (!validCrop(crop)) { failed({}); return; }
+        if (!media_->setCaptureFormat(captureFormat_.effective(), 30)) { failed(media_->lastError(), true); return; }
         if (!media_->start(crop, [this, run, frames](QImage frame) {
             {
                 QMutexLocker lock(&frames->mutex);
@@ -198,6 +305,6 @@ void VideoLinkHost::startMedia(const QJsonObject &grant)
     });
     auto fields = grant;
     fields.insert(QStringLiteral("expected_peer_uid"), QString::number(peerUid));
-    if (!rtc->start(fields) && current()) failed({});
+    if (!rtc->start(fields, format) && current()) failed({});
 }
 } // namespace livehime

@@ -325,6 +325,16 @@ void BiliClient::videoLink(const VideoLinkCommand &command, Callback<QJsonObject
     send(request, std::move(callback));
 }
 
+void BiliClient::videoLinkFriends(qint64 uid, qint64 room, const QString &cursor, Callback<QJsonObject> callback)
+{
+    if (const auto error = sessionError()) { callback(*error); return; }
+    if (uid != validatedUid_ || room != validatedRoom_ || room <= 0) {
+        callback(inputError(QStringLiteral("好友列表只适用于当前已验证账号的直播间。"))); return;
+    }
+    const auto request = protocol::videoLinkFriends(cursor, csrf(), now());
+    if (request.url.isEmpty()) { callback(inputError(QStringLiteral("好友列表分页参数无效，请刷新。"))); return; }
+    send(request, std::move(callback));
+}
 QNetworkReply *BiliClient::fetchRealtime(const protocol::Request &request, Callback<QJsonObject> callback)
 {
     if (const auto error = sessionError()) { callback(*error); return nullptr; }

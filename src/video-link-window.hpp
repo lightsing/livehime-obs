@@ -3,15 +3,19 @@
 #include <QDialog>
 #include <QImage>
 #include <QRectF>
+#include <QSize>
+#include <QPointer>
 #include <QString>
 
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QListWidget;
 
 namespace livehime {
 class VideoLinkSession;
 class VideoLinkCanvas;
+class VideoLinkFriends;
 
 class VideoLinkWindow : public QDialog {
     Q_OBJECT
@@ -19,10 +23,16 @@ public:
     explicit VideoLinkWindow(VideoLinkSession *session, QWidget *parent);
 
     // Normalized to the Program frame (0..1). Null/invalid until the user
-    // makes an explicit selection or chooses the full frame.
+    // confirms the proposed fixed-aspect selection.
     QRectF selectedCrop() const;
+    QSize programSize() const;
+    void setFriendsModel(VideoLinkFriends *friends);
 
     void setTransportStatus(bool available, const QString &reason);
+    void setRuntimeDetails(const QString &text);
+    // Pixel aspect of the negotiated RTC template, never normalized w/h.
+    // Empty resets to the native fallback: landscape 16:9, portrait 9:16.
+    void setCaptureAspectRatio(QSize pixelRatio);
     // A null image means no preview is available. Ignored while the window is hidden.
     void setProgramPreview(const QImage &image);
     // A local preview failure (for example unsupported HDR). Distinct from an unavailable
@@ -30,16 +40,13 @@ public:
     void setPreviewError(const QString &reason);
 
 signals:
-    // Emitted only after the user explicitly picks a directory.
-    void runtimeDirectorySelected(const QString &directory);
+    void runtimeSetupRequested();
     void cropChanged(QRectF crop);
     // Emitted when the window opens and on explicit refresh; stop supplying
     // frames while the window is hidden.
     void previewRequested();
 
 protected:
-    // Overridable so tests need no native dialog. Returns an empty string if cancelled.
-    virtual QString chooseRuntimeDirectory();
     void showEvent(QShowEvent *event) override;
     void hideEvent(QHideEvent *event) override;
 
@@ -48,6 +55,7 @@ private:
     void updateView();
     void clearSelection();
     void onCropEdited();
+    void updateFriendsView();
     bool uidValid(qint64 *uid = nullptr) const;
 
     VideoLinkSession *session_;
@@ -57,10 +65,20 @@ private:
     QLineEdit *uid_;
     QPushButton *runtime_;
     QPushButton *refresh_, *full_, *clear_, *invite_, *accept_, *reject_, *cancel_, *leave_, *close_;
+    QPushButton *cropConfirm_, *cropCancel_;
+    QPointer<VideoLinkFriends> friends_;
+    QWidget *friendsPanel_;
+    QListWidget *friendList_;
+    QLabel *friendStatus_;
+    QPushButton *friendOpen_, *friendRefresh_, *friendMore_, *friendUse_;
+    QString selectedFriendName_;
+    qint64 selectedFriendUid_ = 0;
+    QRectF acceptedCrop_;
     QRectF lastCrop_;
     quint64 context_ = 0;
     bool contextKnown_ = false;
     bool transportAvailable_ = false;
     QString transportReason_;
+    QString runtimeDetails_;
 };
 } // namespace livehime

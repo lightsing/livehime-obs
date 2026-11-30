@@ -86,6 +86,7 @@ Request preLive(qint64 timestampSeconds);
 Request classicPk(ClassicPkOp operation, qint64 uid, qint64 roomId, qint64 pkId, bool continuous,
                   const QByteArray &csrf, qint64 timestampSeconds);
 Request videoLink(const VideoLinkCommand &, const QByteArray &csrf, qint64 timestampSeconds);
+Request videoLinkFriends(const QString &cursor, const QByteArray &csrf, qint64 timestampSeconds);
 Request danmuInfo(qint64 roomId, qint64 timestampSeconds);
 bool validDanmakuText(const QString &text);
 Request sendDanmaku(qint64 roomId, const QString &text, const QByteArray &csrf, const QDateTime &sentAt);

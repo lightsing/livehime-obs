@@ -1,9 +1,12 @@
 #include "video-link-session.hpp"
 #include "video-link-window.hpp"
+#include "video-link-friends.hpp"
+#include "video-link-capture-format.hpp"
 #include <QApplication>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
@@ -16,93 +19,91 @@ namespace {
 void check(bool ok, const char *why)
 {
     if (!ok) {
-        std::fprintf(stderr, "%s\n", why);
+        std::fprintf(stderr, "FAIL: %s\n", why);
         std::exit(1);
     }
 }
-bool closeTo(double a, double b, double tolerance) { return std::abs(a - b) <= tolerance; }
-bool nearRect(const QRectF &a, const QRectF &b, double tolerance)
+bool near(double a, double b, double tolerance = 1e-7)
 {
-    return closeTo(a.left(), b.left(), tolerance) && closeTo(a.top(), b.top(), tolerance) &&
-           closeTo(a.width(), b.width(), tolerance) && closeTo(a.height(), b.height(), tolerance);
+    return std::abs(a - b) <= tolerance;
 }
-
+template <class T> T *child(QWidget &w, const char *name)
+{
+    auto *p = w.findChild<T *>(QString::fromLatin1(name));
+    check(p, name);
+    return p;
+}
 QJsonObject invitation(const QString &session = "s1", qint64 uid = 7, qint64 initiator = 8, qint64 peer = 7)
 {
-    return {{"cmd", "UNIVERSAL_INTERACT_INVITATION"}, {"data", QJsonObject{{"uid", uid}, {"initiator", initiator},
-        {"peer_uid", peer}, {"biz_session_id", session}, {"biz_label", "universal_multi_conn"},
-        {"source", 0}, {"invitation_timeout", 60}, {"user_info", QJsonObject{{"uname", "Peer"}}}}}};
+    return {{"cmd", "UNIVERSAL_INTERACT_INVITATION"},
+            {"data", QJsonObject{{"uid", uid},
+                                 {"initiator", initiator},
+                                 {"peer_uid", peer},
+                                 {"biz_session_id", session},
+                                 {"biz_label", "universal_multi_conn"},
+                                 {"source", 0},
+                                 {"invitation_timeout", 60},
+                                 {"user_info", QJsonObject{{"uname", "Peer"}}}}}};
 }
 QJsonObject join(const QString &session = "s1", qint64 uid = 7)
 {
-    return {{"cmd", "UNIVERSAL_INTERACT_JOIN"}, {"data", QJsonObject{{"uid", uid}, {"biz_session_id", session},
-        {"rtc_channel_id", "r1"}, {"join_token", "synthetic"}, {"enable_video", true},
-        {"biz_label", "universal_multi_conn"}}}};
+    return {{"cmd", "UNIVERSAL_INTERACT_JOIN"},
+            {"data", QJsonObject{{"uid", uid},
+                                 {"biz_session_id", session},
+                                 {"rtc_channel_id", "r1"},
+                                 {"join_token", "synthetic"},
+                                 {"enable_video", true},
+                                 {"biz_label", "universal_multi_conn"}}}};
 }
 
-// Four distinct quadrants so a screenshot shows exactly which part is selected.
-QImage quadrants(int width, int height)
+struct Call {
+    VideoLinkCommand command;
+    Callback<QJsonObject> done;
+};
+QImage preview(QSize original)
 {
-    QImage image(width, height, QImage::Format_RGB32);
-    QPainter painter(&image);
-    painter.fillRect(0, 0, width / 2, height / 2, QColor(214, 69, 65));
-    painter.fillRect(width / 2, 0, width - width / 2, height / 2, QColor(46, 160, 67));
-    painter.fillRect(0, height / 2, width / 2, height - height / 2, QColor(47, 111, 228));
-    painter.fillRect(width / 2, height / 2, width - width / 2, height - height / 2, QColor(234, 190, 40));
+    QImage image(original.scaled(QSize(640, 360), Qt::KeepAspectRatio), QImage::Format_RGBA8888);
+    QPainter p(&image);
+    p.fillRect(image.rect(), QColor("#344d65"));
+    p.fillRect(QRect(0, 0, image.width() / 2, image.height() / 2), QColor("#d64541"));
+    p.fillRect(QRect(image.width() / 2, image.height() / 2, image.width() / 2, image.height() / 2), QColor("#2ea043"));
+    p.end();
+    image.setText("livehime.program.width", QString::number(original.width()));
+    image.setText("livehime.program.height", QString::number(original.height()));
     return image;
 }
-
-QRectF frameOf(const QWidget *canvas, const QSize &image)
+void aspect(QRectF crop, QSize source, double expected)
 {
-    const QRectF avail = QRectF(canvas->rect()).adjusted(12, 12, -12, -12);
-    const double scale = std::min(avail.width() / image.width(), avail.height() / image.height());
-    const QSizeF size(image.width() * scale, image.height() * scale);
-    return QRectF(QPointF(avail.center().x() - size.width() / 2, avail.center().y() - size.height() / 2), size);
+    if (!crop.isValid())
+        std::fprintf(stderr, "Invalid crop for %dx%d at ratio %.8f\n", source.width(), source.height(), expected);
+    check(crop.isValid(), "valid crop");
+    check(near(crop.width() * source.width() / (crop.height() * source.height()), expected, 1e-6),
+          "aspect is fixed in original pixels");
+    check(crop.x() >= -1e-8 && crop.y() >= -1e-8 && crop.right() <= 1 + 1e-8 && crop.bottom() <= 1 + 1e-8,
+          "crop stays within Program");
 }
-QPointF at(const QRectF &frame, double x, double y)
+QRectF frameOf(QWidget *canvas, QSize source)
 {
-    return QPointF(frame.left() + x * frame.width(), frame.top() + y * frame.height());
+    const auto available = QRectF(canvas->rect()).adjusted(12, 12, -12, -12);
+    const double scale = std::min(available.width() / source.width(), available.height() / source.height());
+    const QSizeF size(source.width() * scale, source.height() * scale);
+    return QRectF(available.center() - QPointF(size.width() / 2, size.height() / 2), size);
 }
-
-void mouse(QWidget *target, QEvent::Type type, const QPointF &position)
+QPointF point(QRectF f, QPointF n)
 {
-    const bool pressed = type != QEvent::MouseButtonRelease;
-    QMouseEvent event(type, position, target->mapToGlobal(position), Qt::LeftButton,
-                      pressed ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
-    QApplication::sendEvent(target, &event);
+    return QPointF(f.x() + n.x() * f.width(), f.y() + n.y() * f.height());
 }
-void press(QWidget *target, const QPointF &p) { mouse(target, QEvent::MouseButtonPress, p); }
-void move(QWidget *target, const QPointF &p) { mouse(target, QEvent::MouseMove, p); }
-void release(QWidget *target, const QPointF &p) { mouse(target, QEvent::MouseButtonRelease, p); }
+void mouse(QWidget *target, QEvent::Type type, QPointF p)
+{
+    QMouseEvent e(type, p, target->mapToGlobal(p), Qt::LeftButton,
+                  type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(target, &e);
+}
 void key(QWidget *target, int code, Qt::KeyboardModifiers modifiers = Qt::NoModifier)
 {
-    QKeyEvent event(QEvent::KeyPress, code, modifiers);
-    QApplication::sendEvent(target, &event);
+    QKeyEvent e(QEvent::KeyPress, code, modifiers);
+    QApplication::sendEvent(target, &e);
 }
-
-template <class T> T *child(QWidget &window, const char *name)
-{
-    auto *found = window.findChild<T *>(QString::fromLatin1(name));
-    check(found != nullptr, name);
-    return found;
-}
-
-struct Call { VideoLinkCommand command; Callback<QJsonObject> done; };
-
-// The real chooser is a native modal; tests answer it with a canned result.
-class TestWindow final : public VideoLinkWindow {
-public:
-    using VideoLinkWindow::VideoLinkWindow;
-    QString nextDirectory;
-    int picks = 0;
-
-protected:
-    QString chooseRuntimeDirectory() override
-    {
-        ++picks;
-        return nextDirectory;
-    }
-};
 } // namespace
 
 int main(int argc, char **argv)
@@ -110,154 +111,175 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     QString screenshot;
     for (int i = 1; i + 1 < argc; ++i)
-        if (QString::fromLocal8Bit(argv[i]) == "--screenshot") screenshot = QString::fromLocal8Bit(argv[i + 1]);
-
+        if (QString::fromLocal8Bit(argv[i]) == "--screenshot")
+            screenshot = QString::fromLocal8Bit(argv[i + 1]);
+    int requests = 0;
     QList<Call> calls;
-    VideoLinkSession session([&](const VideoLinkCommand &c, Callback<QJsonObject> done) { calls.append({c, std::move(done)}); });
-    int leaves = 0;
-    QObject::connect(&session, &VideoLinkSession::leaveRequested, &session, [&] { ++leaves; });
+    VideoLinkSession session([&](const VideoLinkCommand &command, Callback<QJsonObject> done) {
+        ++requests;
+        calls.append({command, std::move(done)});
+    });
     session.setContext(1, 7, 123, true);
-
-    TestWindow window(&session, nullptr);
-    int previews = 0;
+    VideoLinkWindow window(&session, nullptr);
+    QList<Callback<QJsonObject>> friendReads;
+    VideoLinkFriends friends([&](const QString &, Callback<QJsonObject> done) { friendReads.append(std::move(done)); });
+    friends.setContext(1, 7, 123, true);
+    window.setFriendsModel(&friends);
+    int previews = 0, setups = 0;
     QList<QRectF> crops;
-    QStringList selectedDirectories;
-    QObject::connect(&window, &VideoLinkWindow::runtimeDirectorySelected, &window,
-                     [&](const QString &directory) { selectedDirectories.append(directory); });
     QObject::connect(&window, &VideoLinkWindow::previewRequested, &window, [&] { ++previews; });
+    QObject::connect(&window, &VideoLinkWindow::runtimeSetupRequested, &window, [&] { ++setups; });
     QObject::connect(&window, &VideoLinkWindow::cropChanged, &window, [&](QRectF c) { crops.append(c); });
-    window.resize(640, 520);
     window.show();
     QApplication::processEvents();
-
     auto *canvas = child<QWidget>(window, "videoLinkCanvas");
+    auto *confirm = child<QPushButton>(window, "videoLinkCropConfirm");
+    auto *cancel = child<QPushButton>(window, "videoLinkCropCancel");
     auto *invite = child<QPushButton>(window, "videoLinkInvite");
+    auto *uid = child<QLineEdit>(window, "videoLinkUid");
+    auto *runtime = child<QPushButton>(window, "videoLinkRuntime");
+    auto *selection = child<QLabel>(window, "videoLinkSelection");
+    check(previews == 1 && !confirm->isEnabled(), "opening requests preview without approving any crop");
+    auto *friendOpen = child<QPushButton>(window, "videoLinkFriendsOpen");
+    auto *friendList = child<QListWidget>(window, "videoLinkFriendsList");
+    auto *friendUse = child<QPushButton>(window, "videoLinkFriendsUse");
+    check(friendReads.isEmpty(), "opening unlocked control panel never automatically fetches friends");
+    friendOpen->click();
+    check(friendReads.size() == 1 && requests == 0, "friend entry explicitly requests one read and never invites");
+    friendReads.takeFirst()(QJsonObject{{"end", true}, {"users", QJsonArray{
+        QJsonObject{{"uid", 8}, {"uname", "Test friend"}, {"can_status", 999}},
+        QJsonObject{{"uid", 9}, {"uname", "Unavailable friend"}, {"reason", QStringLiteral("主播未开播")}}}}});
+    friendList->setCurrentRow(1);
+    check(!friendUse->isEnabled(), "server unavailable reason is shown without selectable invitation shortcut");
+    friendList->setCurrentRow(0); friendUse->click();
+    check(uid->text() == "8" && requests == 0 && !invite->isEnabled(), "choosing friend fills UID but retains explicit crop and invite consent");
+    check(!runtime->text().contains(QStringLiteral("目录")), "automatic preparation replaces manual runtime chooser");
+    runtime->click();
+    check(setups == 1, "runtime retry emits setup request");
+    for (auto *label : window.findChildren<QLabel *>())
+        check(!label->text().contains("5.15"), "no hardcoded old runtime version");
+    window.setTransportStatus(true, {});
+    uid->setText("8");
+    window.setRuntimeDetails(QStringLiteral("当前组件：离线测试版本"));
+    check(child<QLabel>(window, "videoLinkTransport")->text().contains(QStringLiteral("离线测试版本")),
+          "available runtime retains actual version details");
+    window.setProgramPreview(preview(QSize(1920, 1080)));
+    QApplication::processEvents();
+    check(window.programSize() == QSize(1920, 1080), "preview retains original Program dimensions");
+    check(!window.selectedCrop().isValid() && !invite->isEnabled() && crops.isEmpty(),
+          "centered default is a draft until explicit confirm");
+    confirm->click();
+    aspect(window.selectedCrop(), QSize(1920, 1080), 16.0 / 9);
+    check(window.selectedCrop() == QRectF(0, 0, 1, 1) && invite->isEnabled(),
+          "native landscape fallback16:9 fits matching Program");
+    window.setCaptureAspectRatio(QSize(4, 3));
+    aspect(window.selectedCrop(), QSize(1920, 1080), 4.0 / 3);
+    check(near(window.selectedCrop().x(), .125) && near(window.selectedCrop().width(), .75),
+          "4:3 template centers and shrinks approved16:9 region");
+    const QRectF beforeKey = window.selectedCrop();
+    key(canvas, Qt::Key_Right);
+    check(window.selectedCrop() == beforeKey, "editing leaves active shared crop unchanged until confirm");
+    confirm->click();
+    check(near(window.selectedCrop().x() - beforeKey.x(), 1.0 / 1920),
+          "keyboard step is one original pixel, not thumbnail pixel");
+    const auto beforeResolutionChange = window.selectedCrop();
+    window.setProgramPreview(preview(QSize(3840, 2160)));
+    check(window.selectedCrop() == beforeResolutionChange, "same-aspect Program resize preserves normalized consent");
+    key(canvas, Qt::Key_Right);
+    confirm->click();
+    check(near(window.selectedCrop().x() - beforeResolutionChange.x(), 1.0 / 3840),
+          "keyboard follows updated original dimensions rather than stale thumbnail dimensions");
+    window.setProgramPreview(preview(QSize(1920, 1080)));
+    const QRectF beforeDrag = window.selectedCrop();
+    const auto frame = frameOf(canvas, QSize(1920, 1080));
+    const auto corner = point(frame, beforeDrag.bottomRight());
+    mouse(canvas, QEvent::MouseButtonPress, corner);
+    mouse(canvas, QEvent::MouseMove, corner - QPointF(70, 50));
+    window.setCaptureAspectRatio(QSize(8, 6));
+    mouse(canvas, QEvent::MouseButtonRelease, corner - QPointF(70, 50));
+    check(window.selectedCrop() == beforeDrag, "resize remains draft");
+    const auto pendingSelection = selection->text();
+    check(pendingSelection.contains(QStringLiteral("待确认")), "equivalent aspect refresh preserves ongoing resize");
+    window.setCaptureAspectRatio(QSize(1280, 960));
+    check(selection->text() == pendingSelection, "equivalent platform dimensions preserve unconfirmed proposal");
+    cancel->click();
+    confirm->click();
+    check(window.selectedCrop() == beforeDrag, "cancel restores prior approved selection");
+    mouse(canvas, QEvent::MouseButtonPress, corner);
+    mouse(canvas, QEvent::MouseMove, corner - QPointF(70, 50));
+    mouse(canvas, QEvent::MouseButtonRelease, corner - QPointF(70, 50));
+    confirm->click();
+    aspect(window.selectedCrop(), QSize(1920, 1080), 4.0 / 3);
+    check(window.selectedCrop().width() < beforeDrag.width(), "corner resizing preserves template aspect");
+    const auto beforeUpdate = window.selectedCrop();
+    VideoLinkCaptureFormat format;
+    format.request(QSize(1920, 1080), QJsonObject{{"pub_sub_control", QJsonObject{{"rtc_resolution", QJsonObject{
+        {"horizontal_width", 1280}, {"horizontal_height", 960}}}}}});
+    format.freeze();
+    format.request(QSize(1920, 1080), QJsonObject{{"pub_sub_control", QJsonObject{{"rtc_resolution", QJsonObject{
+        {"horizontal_width", 700}, {"horizontal_height", 1000}}}}}});
+    window.setCaptureAspectRatio(format.effective());
+    check(window.selectedCrop() == beforeUpdate, "active requested template update preserves frozen run ROI aspect");
+    format.release(); window.setCaptureAspectRatio(format.effective());
+    aspect(window.selectedCrop(), QSize(1920, 1080), .7);
+    check(beforeUpdate.adjusted(-1e-9, -1e-9, 1e-9, 1e-9).contains(window.selectedCrop()),
+          "new non-square template never expands previous consent");
+    key(canvas, Qt::Key_Delete);
+    check(!window.selectedCrop().isValid() && !crops.last().isValid() && !invite->isEnabled(),
+          "Delete immediately withdraws consent");
+    window.setCaptureAspectRatio({});
+    window.setProgramPreview(preview(QSize(720, 1280)));
+    confirm->click();
+    aspect(window.selectedCrop(), QSize(720, 1280), 9.0 / 16);
+    check(window.selectedCrop() == QRectF(0, 0, 1, 1), "portrait native fallback fits portrait Program");
+    window.setProgramPreview(preview(QSize(1080, 1080)));
+    confirm->click();
+    aspect(window.selectedCrop(), QSize(1080, 1080), 9.0 / 16);
+    check(near(window.selectedCrop().x(), 7.0 / 32) && near(window.selectedCrop().height(), 1),
+          "native strict width>height orientation centers vertical fallback inside square Program");
+    window.setProgramPreview(preview(QSize(400, 100)));
+    check(!window.selectedCrop().isValid(), "orientation change clears approval");
+    confirm->click();
+    aspect(window.selectedCrop(), QSize(400, 100), 16.0 / 9);
+    check(near(window.selectedCrop().height(), 1) && near(window.selectedCrop().width(), 4.0 / 9),
+          "ultrawide crop uses pixel aspect instead of normalized aspect");
+    window.setProgramPreview(preview(QSize(100, 400)));
+    confirm->click();
+    aspect(window.selectedCrop(), QSize(100, 400), 9.0 / 16);
+    check(near(window.selectedCrop().width(), 1) && near(window.selectedCrop().height(), 4.0 / 9),
+          "ultratall crop uses pixel aspect");
+    window.setCaptureAspectRatio(QSize(3, 4));
+    aspect(window.selectedCrop(), QSize(100, 400), 3.0 / 4);
+    window.setProgramPreview(preview(QSize(1920, 1080)));
+    window.setCaptureAspectRatio(QSize(4, 3));
+    confirm->click();
+    check(selection->text().contains(QStringLiteral("像素")), "selection reports source pixel units");
+    if (!screenshot.isEmpty())
+        check(window.grab().save(screenshot), "save screenshot");
+    session.setContext(2, 7, 124, true);
+    check(!window.selectedCrop().isValid() && uid->text().isEmpty() && !confirm->isEnabled(),
+          "context change clears crop, preview, and peer");
+    check(requests == 0, "crop editing and runtime setup never issue signaling requests");
+    window.hide();
+    const int beforeShow = previews;
+    window.show();
+    QApplication::processEvents();
+    check(previews == beforeShow + 1, "reopening asks for fresh preview");
+    window.setPreviewError(QStringLiteral("预览失败，请重试"));
+    check(!confirm->isEnabled(), "preview failure cannot approve stale content");
     auto *accept = child<QPushButton>(window, "videoLinkAccept");
     auto *leave = child<QPushButton>(window, "videoLinkLeave");
-    auto *runtime = child<QPushButton>(window, "videoLinkRuntime");
-    auto *full = child<QPushButton>(window, "videoLinkFull");
-    auto *uid = child<QLineEdit>(window, "videoLinkUid");
-    auto *selectionLabel = child<QLabel>(window, "videoLinkSelection");
-    auto *transportLabel = child<QLabel>(window, "videoLinkTransport");
-    check(canvas->width() >= 320 && canvas->height() >= 180, "canvas keeps a usable low-resolution size");
-    check(previews == 1, "opening requests one preview");
-    check(!window.selectedCrop().isValid() && crops.isEmpty(), "no selection before user action");
-    check(!full->isEnabled(), "full frame needs a real preview");
-
-    // Gating: transport, preview, selection and peer are each required.
-    uid->setText("8");
-    check(!invite->isEnabled(), "no invite without transport, preview or selection");
-    window.setTransportStatus(true, QString());
-    check(!transportLabel->isVisibleTo(&window) && !invite->isEnabled(), "transport alone is not enough");
-    window.setProgramPreview(quadrants(400, 100));
-    check(full->isEnabled() && !invite->isEnabled(), "preview alone is not enough");
-    check(!window.selectedCrop().isValid() && crops.isEmpty(), "a preview does not select anything");
-
-    // Wide frame has letterbox bands above and below.
-    QRectF frame = frameOf(canvas, QSize(400, 100));
-    check(frame.top() > 40 && closeTo(frame.width(), canvas->width() - 24, 0.5), "wide frame is letterboxed vertically");
-    press(canvas, at(frame, 0.25, 0.25));
-    move(canvas, at(frame, 0.5, 0.5));
-    move(canvas, at(frame, 0.75, 0.75));
-    check(!window.selectedCrop().isValid() && crops.isEmpty(), "a drag in progress is not reported as the crop");
-    key(canvas, Qt::Key_Escape);
-    release(canvas, at(frame, 0.75, 0.75));
-    check(!window.selectedCrop().isValid() && crops.isEmpty(), "Esc cancels the drag");
-    press(canvas, at(frame, 0.25, 0.25));
-    move(canvas, at(frame, 0.5, 0.5));
-    move(canvas, at(frame, 0.75, 0.75));
-    check(crops.isEmpty(), "no signal during drag");
-    release(canvas, at(frame, 0.75, 0.75));
-    check(crops.size() == 1 && nearRect(window.selectedCrop(), QRectF(0.25, 0.25, 0.5, 0.5), 0.02),
-          "horizontal letterbox maps to the picture, not the widget");
-    key(canvas, Qt::Key_Delete);
-    check(!window.selectedCrop().isValid() && !crops.last().isValid(), "Delete clears the selection");
-    const int before = crops.size();
-    press(canvas, QPointF(frame.center().x(), frame.top() - 8));
-    move(canvas, at(frame, 0.5, 0.5));
-    release(canvas, at(frame, 0.5, 0.5));
-    check(!window.selectedCrop().isValid() && crops.size() == before, "a drag started in the letterbox is ignored");
-
-    // Tall frame has pillars; a different shape discards any old selection.
-    window.setProgramPreview(quadrants(100, 400));
-    frame = frameOf(canvas, QSize(100, 400));
-    check(frame.left() > 40, "tall frame is letterboxed horizontally");
-    press(canvas, QPointF(frame.left() - 8, frame.center().y()));
-    move(canvas, at(frame, 0.5, 0.5));
-    release(canvas, at(frame, 0.5, 0.5));
-    check(!window.selectedCrop().isValid(), "pillarbox start is ignored");
-    press(canvas, at(frame, 0.25, 0.25));
-    move(canvas, at(frame, 0.75, 0.75));
-    release(canvas, at(frame, 0.75, 0.75));
-    check(nearRect(window.selectedCrop(), QRectF(0.25, 0.25, 0.5, 0.5), 0.02), "vertical letterbox maps correctly");
-    window.setProgramPreview(quadrants(100, 100));
-    check(!window.selectedCrop().isValid() && !crops.last().isValid(), "a different frame shape discards the selection");
-
-    // Pixel-scale selection on a small real preview, then keyboard refinement.
-    window.setProgramPreview(quadrants(64, 36));
-    frame = frameOf(canvas, QSize(64, 36));
-    press(canvas, at(frame, 10.0 / 64, 10.0 / 36));
-    move(canvas, at(frame, 12.0 / 64, 12.0 / 36));
-    release(canvas, at(frame, 12.0 / 64, 12.0 / 36));
-    check(nearRect(window.selectedCrop(), QRectF(10.0 / 64, 10.0 / 36, 2.0 / 64, 2.0 / 36), 1e-6),
-          "two-pixel selection is accepted and pixel aligned");
-    key(canvas, Qt::Key_Right, Qt::ControlModifier);
-    check(nearRect(window.selectedCrop(), QRectF(10.0 / 64, 10.0 / 36, 3.0 / 64, 2.0 / 36), 1e-6), "Ctrl+Right resizes by one pixel");
-    key(canvas, Qt::Key_Down);
-    check(nearRect(window.selectedCrop(), QRectF(10.0 / 64, 11.0 / 36, 3.0 / 64, 2.0 / 36), 1e-6), "Down moves by one pixel");
-
-    // Explicit full-frame choice and invitation gating.
-    full->click();
-    check(window.selectedCrop() == QRectF(0, 0, 1, 1) && selectionLabel->text().contains("宽 100.0%"), "full frame is explicit");
-    check(invite->isEnabled(), "provider, selection and peer enable the invite");
-    window.setTransportStatus(false, "测试原因");
-    check(!invite->isEnabled() && transportLabel->isVisibleTo(&window) && transportLabel->text().contains("测试原因"),
-          "backend capability is required and explained");
-    check(runtime->isVisibleTo(&window) && transportLabel->text().contains("5.15.0.7025") &&
-              transportLabel->text().count(QStringLiteral("测试原因")) == 1,
-          "idle users can locate the tested runtime");
-    window.nextDirectory = QString();
-    runtime->click();
-    check(window.picks == 1 && selectedDirectories.isEmpty(), "cancelling the chooser emits nothing");
-    window.nextDirectory = "D:/Livehime";
-    runtime->click();
-    check(window.picks == 2 && selectedDirectories == QStringList{"D:/Livehime"}, "chosen directory is emitted");
-    window.setTransportStatus(true, QString());
-    window.setPreviewError("当前画面为 HDR，暂不支持预览");
-    check(!runtime->isVisibleTo(&window) && !full->isEnabled() && child<QPushButton>(window, "videoLinkRefresh")->isEnabled(),
-          "a preview error hides the runtime selector, drops the frame and keeps retry");
-    window.setProgramPreview(quadrants(64, 36));
-    check(full->isEnabled(), "a successful preview recovers from the error");
-    window.setTransportStatus(true, QString());
-    uid->setText("0");
-    check(!invite->isEnabled(), "invalid peer disables the invite");
-    uid->setText("8");
-    invite->click();
-    check(calls.size() == 1 && calls[0].command.operation == VideoLinkOp::Invite && calls[0].command.peerUid == 8,
-          "invite uses the entered peer");
-    calls.clear();
-
-    // Room change resets everything tied to the old context.
-    const int previewsBefore = previews;
-    session.setContext(1, 7, 124, true);
-    check(!window.selectedCrop().isValid() && !crops.last().isValid() && uid->text().isEmpty() && !full->isEnabled(),
-          "room change drops selection, peer and preview");
-    check(previews == previewsBefore + 1, "room change requests a fresh preview");
-    window.setProgramPreview(quadrants(64, 36));
-    full->click();
-    check(window.selectedCrop().isValid(), "selection can be made again");
-    session.setContext(2, 9, 124, true);
-    check(!window.selectedCrop().isValid() && !crops.last().isValid(), "account change drops the selection");
-
+    int leaves = 0;
+    QObject::connect(&session, &VideoLinkSession::leaveRequested, &session, [&] { ++leaves; });
     // Closing the control window never hangs up an established call.
     session.setContext(3, 7, 123, true);
-    window.setProgramPreview(quadrants(64, 36));
+    window.setProgramPreview(preview(QSize(1920, 1080)));
     session.receive({invitation()});
     check(session.canAccept() && !accept->isEnabled(), "accept needs a selection");
     check(accept->isVisibleTo(&window) && !invite->isVisibleTo(&window) &&
               child<QLabel>(window, "videoLinkInvitation")->isVisibleTo(&window),
           "incoming shows acceptance and hides the invite form");
-    full->click();
+    confirm->click();
     check(accept->isEnabled(), "accept becomes available with provider and selection");
     accept->click();
     check(calls.size() == 1 && calls[0].command.operation == VideoLinkOp::Accept, "accept command sent once");
@@ -285,48 +307,31 @@ int main(int argc, char **argv)
     window.setTransportStatus(false, "x");
     check(!runtime->isVisibleTo(&window), "runtime directory cannot change during a call");
     window.setTransportStatus(true, QString());
+    window.setTransportStatus(true, QStringLiteral("平台视频规格已更新；重新连线后应用新规格。"));
+    check(child<QLabel>(window, "videoLinkTransport")->isVisibleTo(&window) &&
+              child<QLabel>(window, "videoLinkTransport")->text().contains(QStringLiteral("重新连线")),
+          "running call displays deferred platform format update without hiding it as available transport");
+    window.setTransportStatus(true, QString());
     check(child<QLabel>(window, "videoLinkPhase")->text() == session.phaseLabel(), "phase text comes from the session");
     window.close();
     QApplication::processEvents();
-    check(!window.isVisible() && leaves == 0 && calls.isEmpty() && session.phase() == VideoLinkSession::Phase::Connected,
+    check(!window.isVisible() && leaves == 0 && calls.isEmpty() &&
+              session.phase() == VideoLinkSession::Phase::Connected,
           "closing the window keeps the call");
-    window.setProgramPreview(quadrants(64, 36));
+    window.setProgramPreview(preview(QSize(1920, 1080)));
     window.show();
     QApplication::processEvents();
-    check(previews >= previewsBefore + 2 && !full->isEnabled(), "reopen requests a new preview; hidden frames were not kept");
+    check(previews >= beforeShow + 2 && !confirm->isEnabled(),
+          "reopen requests a new preview; hidden frames were not kept");
     leave->click();
-    check(leaves == 1 && calls.size() == 1 && calls[0].command.operation == VideoLinkOp::Leave, "explicit hangup works");
+    check(leaves == 1 && calls.size() == 1 && calls[0].command.operation == VideoLinkOp::Leave,
+          "explicit hangup works");
     calls.takeFirst().done(QJsonObject{});
 
     for (auto *text : window.findChildren<QLabel *>())
         check(text->textFormat() == Qt::PlainText, "labels are plain text");
 
-    {
-        VideoLinkSession signedOut([](const VideoLinkCommand &, Callback<QJsonObject>) {});
-        VideoLinkWindow idle(&signedOut, nullptr);
-        idle.show();
-        QApplication::processEvents();
-        auto *idleInvite = child<QPushButton>(idle, "videoLinkInvite");
-        check(idleInvite->isVisibleTo(&idle) && !idleInvite->isEnabled() && !child<QLineEdit>(idle, "videoLinkUid")->isEnabled(),
-              "signed-out users see a disabled invite form");
-    }
-
-    if (!screenshot.isEmpty()) {
-        // Honest idle example: a fresh context, a real preview and a partial crop made by dragging.
-        session.setContext(4, 7, 123, true);
-        check(session.phase() == VideoLinkSession::Phase::Idle && calls.isEmpty(), "screenshot starts idle");
-        window.setTransportStatus(true, QString());
-        window.setProgramPreview(quadrants(1280, 720));
-        uid->setText("10001");
-        QApplication::processEvents();
-        const QRectF shot = frameOf(canvas, QSize(1280, 720));
-        press(canvas, at(shot, 0.1, 0.15));
-        move(canvas, at(shot, 0.35, 0.4));
-        move(canvas, at(shot, 0.6, 0.7));
-        release(canvas, at(shot, 0.6, 0.7));
-        check(window.selectedCrop().isValid() && window.selectedCrop() != QRectF(0, 0, 1, 1) && invite->isEnabled(),
-              "screenshot shows a partial crop ready to invite");
-        check(window.grab().save(screenshot), "screenshot saved");
-    }
+    std::puts("PASS: native fixed pixel aspect, source metadata, consent, template shrink, portrait, keyboard, runtime "
+              "setup");
     return 0;
 }

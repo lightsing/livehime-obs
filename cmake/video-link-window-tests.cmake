@@ -1,6 +1,7 @@
 if(BUILD_TESTING)
   add_executable(video-link-window-test tests/video-link-window-test.cpp
     src/video-link-window.cpp src/video-link-window.hpp src/video-link-session.cpp src/video-link-session.hpp
+    src/video-link-friends.cpp src/video-link-friends.hpp
     src/protocol.cpp src/protocol.hpp)
   target_include_directories(video-link-window-test PRIVATE src)
   target_link_libraries(video-link-window-test PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)

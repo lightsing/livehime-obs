@@ -1,5 +1,6 @@
 #include "video-link-rtc.hpp"
 #include "rtc-host/peer-state.hpp"
+#include "rtc-host/video-spec.hpp"
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QJsonObject>
@@ -40,9 +41,14 @@ int main(int argc, char **argv)
     check(!VideoLinkRtc::validJoinFields(same), "self peer rejected");
     auto fraction = fields; fraction["uid"] = 7.5;
     check(!VideoLinkRtc::validJoinFields(fraction), "fractional uid rejected");
+    check(rtcspec::validPublishSize({1280, 720}) && rtcspec::validPublishSize({720, 1280}), "landscape and portrait dimensions accepted");
+    check(rtcspec::validPublishSize({1080, 1920}), "portrait full HD within pixel budget");
+    check(!rtcspec::validPublishSize({1920, 1920}) && !rtcspec::validPublishSize({721, 1280}) &&
+          !rtcspec::validPublishSize({0, 720}), "oversized, unaligned and empty dimensions rejected");
     VideoLinkRtc rtc;
     int errors = 0; QObject::connect(&rtc, &VideoLinkRtc::error, &app, [&](const QString &) { ++errors; });
     check(!rtc.start({}) && errors == 1 && !rtc.active(), "invalid grant never starts helper or media");
+    check(!rtc.start(fields, {1920, 1920}) && errors == 2 && !rtc.active(), "invalid dimensions never initialize runtime");
     QElapsedTimer timer; timer.start(); rtc.stop();
     check(timer.elapsed() < 100, "idle stop is immediate");
     if (argc < 2 || QString::fromLocal8Bit(argv[1]).isEmpty()) { VideoLinkRtc::shutdown(); return 0; }

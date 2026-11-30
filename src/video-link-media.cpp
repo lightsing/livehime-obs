@@ -279,6 +279,8 @@ struct VideoLinkMedia::Impl {
 
         if (ready && receiver) {
             auto image = readBounded(program);
+            image.setText(QStringLiteral("livehime.program.width"), QString::number(width));
+            image.setText(QStringLiteral("livehime.program.height"), QString::number(height));
             postPreview(receiver, std::move(ready), previewRevision, std::move(image));
         }
 
@@ -367,10 +369,12 @@ VideoLinkMedia::~VideoLinkMedia() { stop(); }
 
 bool VideoLinkMedia::setCaptureFormat(QSize maximumSize, int framesPerSecond)
 {
-    if (maximumSize.width() < 1 || maximumSize.height() < 1 ||
-        maximumSize.width() > 1920 || maximumSize.height() > 1080 ||
+    if (maximumSize.width() < 64 || maximumSize.height() < 64 ||
+        maximumSize.width() > 1920 || maximumSize.height() > 1920 ||
+        qint64(maximumSize.width()) * maximumSize.height() > 1920 * 1080 ||
+        maximumSize.width() % 4 || maximumSize.height() % 2 ||
         framesPerSecond < 1 || framesPerSecond > 60) {
-        d->fail(QStringLiteral("连麦视频规格无效，请使用不超过 1920×1080、1–60 FPS 的格式。"));
+        d->fail(QStringLiteral("连麦视频规格无效，请使用不超过 2073600 像素、每边 64–1920 像素、1–60 FPS 的格式。"));
         return false;
     }
     std::lock_guard lock(d->mutex);

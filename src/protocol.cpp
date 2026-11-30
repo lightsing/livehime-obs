@@ -288,6 +288,18 @@ Request videoLink(const VideoLinkCommand &command, const QByteArray &csrf, qint6
         return {"GET", withQuery(QString::fromLatin1(LiveApi) + path, params), {}, serialize(p)};
     return {"POST", QUrl(QString::fromLatin1(LiveApi) + path), serialize(params), serialize(p), {}, true};
 }
+Request videoLinkFriends(const QString &cursor, const QByteArray &csrf, qint64 now)
+{
+    if (csrf.isEmpty() || cursor.toUtf8().size() > 512 || unsafeBytes(cursor.toUtf8())) return {};
+    // 8.15 secret 0x3eadb0: common parameters, session_id cursor, existing
+    // signature routine, CSRF, then the normal authenticated read-only GET.
+    auto p = common(now);
+    p["session_id"] = cursor.toUtf8();
+    auto params = signedParams(p);
+    addCsrf(params, csrf);
+    return {"GET", withQuery(QString::fromLatin1(LiveApi) +
+        "/xlive/app-blink/v1/universalInteract/FriendList", params), {}, serialize(p)};
+}
 Request danmuInfo(qint64 roomId, qint64 now)
 {
     auto p = common(now);
