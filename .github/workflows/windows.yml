@@ -133,6 +133,11 @@ jobs:
           try {
             & ./scripts/test-installer.ps1 -InstallerPath "dist/$env:PACKAGE_PREFIX-setup.exe" `
               -PackagePath "dist/$env:PACKAGE_PREFIX.zip" -Workspace build/installer-validation
+            # Exercise user environment changes with isolated registry and filesystem roots.
+            & ./scripts/build-installer.ps1 -PackagePath "dist/$env:PACKAGE_PREFIX.zip" `
+              -OutputDirectory build/user-installer -FixtureIdentity -ToolsRoot .tools -Offline
+            & ./scripts/test-installer.ps1 -InstallerPath "build/user-installer/$env:PACKAGE_PREFIX-setup-fixture.exe" `
+              -PackagePath "dist/$env:PACKAGE_PREFIX.zip" -Workspace build/user-validation -FixtureIdentity
           } finally { Stop-Transcript | Out-Null }
 
       - name: Build and verify npm installer tarball
@@ -157,6 +162,15 @@ jobs:
           if (!$installer.passed -or $installer.retainedCurrentUserRegistration -or
               @($installer.tests).Count -lt 31 -or @($installer.tests | Where-Object { !$_.passed }).Count -ne 0) {
             throw 'Installer validation is incomplete or failed.'
+          }
+          $userReports = @(Get-ChildItem -LiteralPath build/user-validation -Filter validation.json -File -Recurse)
+          if ($userReports.Count -ne 1) { throw 'Expected one current-user validation report.' }
+          $userInstaller = Get-Content -Raw -LiteralPath $userReports[0].FullName | ConvertFrom-Json
+          if (!$userInstaller.fixtureIdentity -or !$userInstaller.passed -or $userInstaller.retainedCurrentUserRegistration -or
+              $userInstaller.packageSha256 -cne $installer.packageSha256 -or
+              @($userInstaller.tests).Count -le @($installer.tests).Count -or
+              @($userInstaller.tests | Where-Object { !$_.passed }).Count -ne 0) {
+            throw 'Current-user installer validation is incomplete or failed.'
           }
           $prefix = $env:PACKAGE_PREFIX
           $sourceBundle = Get-Content -Raw -LiteralPath logs/ci/source-bundle.json | ConvertFrom-Json
@@ -206,6 +220,8 @@ jobs:
             dllLoad = [ordered]@{ passed = $load.loaded; moduleApi = $load.moduleApi; scope = $load.scope }
             installer = [ordered]@{ passed = $installer.passed; count = @($installer.tests).Count
               tests = @($installer.tests | Select-Object name, passed, seconds); scope = $installer.scope }
+            userInstallerFixture = [ordered]@{ passed = $userInstaller.passed; count = @($userInstaller.tests).Count
+              tests = @($userInstaller.tests | Select-Object name, passed, seconds); scope = $userInstaller.scope }
             sources = [ordered]@{ qtBaseArchive = $qtArchives[0]; buildRecipesArchive = $recipeArchives[0] }
             files = $files
             limitations = 'Synthetic offline checks only. No account login, real streaming, room edits, or long-duration media validation.'
@@ -249,6 +265,8 @@ jobs:
             build/CMakeFiles/CMakeConfigureLog.yaml
             build/installer-validation/**/validation.json
             build/installer-validation/**/logs/*.log
+            build/user-validation/**/validation.json
+            build/user-validation/**/logs/*.log
           if-no-files-found: warn
           retention-days: 14
 
@@ -302,6 +320,12 @@ jobs:
             if ($records.Count -ne 1 -or $actual -cne $records[0].sha256) { throw "Asset verification failed: $name" }
           }
           @(
+            if ($env:RELEASE_VERSION -in @('0.4.12', '0.4.13-beta.1')) {
+              '- 修复标准版 OBS 选择「仅为我安装」后仍要求管理员权限的问题。安装器会沿用 OBS_PLUGINS_PATH，未设置时才在当前用户下配置插件目录。'
+              '- 如果 OBS 无法识别插件路径中的中文等字符，安装器会提示改选兼容路径。使用启动器的用户请重启启动器，让新路径生效。'
+              '- 升级保留原安装范围。从「为所有用户安装」切换到「仅为我安装」前，请先卸载旧插件。卸载会保留场景、账号缓存和其他插件使用的路径。'
+              ''
+            }
             if ($env:RELEASE_VERSION -in @('0.4.11', '0.4.12-beta.1')) {
               '- 普通弹幕不再误显示「回复：」，实际回复保留标识。'
               '- 新关注用橙色粗体显示，深色和浅色主题下都会调整对比度。'
@@ -343,7 +367,7 @@ jobs:
             }
             "Requires OBS Studio 33 or later on Windows x64. Built with OBS Studio $($report.obsVersion) and Qt $($report.qtVersion).",
             '',
-            'Close OBS and run the setup EXE. Setup selects the shared ProgramData directory for standard installations or the local plugins directory when it detects a portable OBS installation. The ZIP keeps the legacy layout.',
+            'Close OBS and run the setup EXE. Current-user installs use OBS_PLUGINS_PATH and configure it under LocalAppData when unset. All-user installs use ProgramData. Portable OBS uses its own plugins directory. The ZIP keeps the legacy layout.',
             '',
             '从 0.4.0 起，已启用自动更新的插件会优先通过国内 npm 镜像下载更新。正常退出所有 OBS 实例后，安装向导会打开。',
             '',

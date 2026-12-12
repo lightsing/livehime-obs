@@ -10,21 +10,22 @@
 
 ### 推荐方式：直接用安装包
 
-[下载正式版 0.4.11 安装包](https://github.com/lightsing/livehime-obs/releases/download/v0.4.11/livehime-obs-0.4.11-windows-x64-setup.exe) · [下载测试版 0.4.12-beta.1 安装包](https://github.com/lightsing/livehime-obs/releases/download/v0.4.12-beta.1/livehime-obs-0.4.12-beta.1-windows-x64-setup.exe)
+[下载正式版 0.4.12 安装包](https://github.com/lightsing/livehime-obs/releases/download/v0.4.12/livehime-obs-0.4.12-windows-x64-setup.exe) · [下载测试版 0.4.13-beta.1 安装包](https://github.com/lightsing/livehime-obs/releases/download/v0.4.13-beta.1/livehime-obs-0.4.13-beta.1-windows-x64-setup.exe)
 
 1. **安装前先退出所有 OBS 窗口**，避免插件文件被占用。
-2. **升级会沿用原插件目录**。已安装的用户可以直接覆盖升级，登录状态会保留。如果上次装错了位置，请先卸载旧插件，再运行安装器选择正确的 OBS 目录。
+2. **首次安装时选择安装范围**。选择「仅为我安装」无需管理员权限。升级会沿用原安装范围和目录，保留登录状态。要从共享安装切换到当前用户，请先卸载原插件，避免 OBS 加载两份副本。
 3. **选择 OBS 主程序目录**。通常是 `C:\Program Files\obs-studio`。安装器会检查该目录下的 `bin\64bit\obs64.exe`、OBS 版本和 Qt 运行库，缺少文件时会提示重新选择。
 4. **首次安装时确认插件目录**。安装器会自动填写插件位置，并拦截 OBS 无法加载的目录。
-   - 标准版使用 `C:\ProgramData\obs-studio\plugins\livehime-obs`，需要管理员权限。
+   - 标准版选择「仅为我安装」时，默认使用 `%LOCALAPPDATA%\obs-studio\plugins\livehime-obs`。安装器会沿用已有的 `OBS_PLUGINS_PATH`，未设置时才为当前用户创建这个变量，指向插件的上级目录。若安装器提示路径编码不兼容，请按提示选择只含英文、数字或英文符号的个人目录。
+   - 「为所有用户安装」使用 `C:\ProgramData\obs-studio\plugins\livehime-obs`，需要管理员权限。
    - 检测到便携模式标记文件时，使用所选 OBS 目录下的 `plugins\livehime-obs`。
-   - 如果已通过 `OBS_PLUGINS_PATH` 配置额外的插件目录，也可以选择该目录下的 `livehime-obs`。
+   - 如果通过启动器打开 OBS，请先退出并重新打开启动器，让它读取新的环境变量。
 5. **在 OBS 中打开面板**：启动 OBS，在顶部菜单「停靠窗口 / Docks」里勾选「B站直播」。如果点扫码登录时提示缺少组件，安装一下微软的 [Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) 即可。
 
 > **安装补充说明**
 > - 安装包目前没有购买微软代码签名，如果 Windows 弹出保护提示，点「更多信息 → 仍要运行」即可。
-> - 卸载只会删除插件本身的文件，不会动你的 OBS 场景、配置和账号缓存。
-> - 通过 ZIP 安装且仍在使用 0.4.0 之前版本的用户，请先退出 OBS，再用 [0.4.11 便携 ZIP](https://github.com/lightsing/livehime-obs/releases/download/v0.4.11/livehime-obs-0.4.11-windows-x64.zip) 覆盖原目录。之后可在插件内自动更新。
+> - 卸载会保留 OBS 场景、配置和账号缓存。只有安装器创建的 `OBS_PLUGINS_PATH` 仍指向原目录，且该目录下没有其他插件文件夹时，卸载程序才会移除这个变量。
+> - 通过 ZIP 安装且仍在使用 0.4.0 之前版本的用户，请先退出 OBS，再用 [0.4.12 便携 ZIP](https://github.com/lightsing/livehime-obs/releases/download/v0.4.12/livehime-obs-0.4.12-windows-x64.zip) 覆盖原目录。之后可在插件内自动更新。
 
 ### 自动更新
 
