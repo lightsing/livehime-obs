@@ -95,7 +95,7 @@ RoomRealtime::RoomRealtime(LiveController *c, QObject *p) : QObject(p), controll
                             {"config", QJsonObject{{"value_text", QStringLiteral("贡献值")}}}};
     guard_ = QJsonObject{
         {"rows",
-         QJsonArray{QJsonObject{{"rank", 1},
+         QJsonArray{QJsonObject{{"rank", 1}, {"uid", 77},
                                 {"name", QStringLiteral("离线合成舰长")},
                                 {"guard_level", 3},
                                 {"accompany", 99}},
@@ -519,6 +519,82 @@ static void checkLockedDanmaku(RoomRealtime &service) {
     check(!controls->isVisible() && !controls->isWindow(), "shutdown removes the locked input tool");
 }
 
+static void checkDanmakuFeedback(LiveController &controller) {
+    QTemporaryDir dir;
+    RoomRealtime service(&controller);
+    FloatingWindows windows(&service, dir.path());
+    windows.showWindow(0);
+    auto *dock = windows.dockWidget(0);
+    dock->resize(340, 550);
+    auto message = [](QString name, QString body, QJsonObject extra) {
+        QJsonArray meta;
+        while (meta.size() < 15) meta.append(0);
+        meta.append(QJsonObject{{"extra", extra}});
+        return QJsonObject{{"cmd", "DANMU_MSG"}, {"info", QJsonArray{meta, body, QJsonArray{42, name}}}};
+    };
+    QJsonArray events;
+    for (int n = 0; n < 24; ++n)
+        events.append(message(QStringLiteral("听众 %1").arg(n), QStringLiteral("晚上好"), {{"show_reply", true}}));
+    events.append(message(QStringLiteral("小鱼"), QStringLiteral("今天的歌单好听"), {{"show_reply", false}, {"reply_mid", 12}}));
+    events.append(message(QStringLiteral("小岛电台"), QStringLiteral("谢谢！"), {{"show_reply", true}, {"reply_uname", "小鱼"}}));
+    events.append(QJsonObject{{"cmd", "INTERACT_WORD"}, {"data", QJsonObject{{"msg_type", 2}, {"uname", "青柠_Tsing"}}}});
+    service.events(events);
+    settle();
+    auto *chat = dock->findChild<QListView *>("messageHistory");
+    auto *activity = dock->findChild<QListView *>("antiHistory");
+    auto *row = dock->findChild<QWidget *>("danmakuInputRow");
+    auto *input = dock->findChild<QLineEdit *>("danmakuInput");
+    auto *send = dock->findChild<QPushButton *>("danmakuSend");
+    auto *feedback = chat->findChild<QLabel *>("danmakuSendStatus");
+    check(feedback && feedback->isHidden() && feedback->testAttribute(Qt::WA_TransparentForMouseEvents),
+          "send feedback starts hidden and cannot intercept clicks in the chat viewport");
+    if (!feedback) return;
+    check(chat->model()->index(0, 0).data().toString() == QStringLiteral("听众 0：晚上好") &&
+          chat->model()->index(24, 0).data().toString() == QStringLiteral("小鱼：今天的歌单好听") &&
+          chat->model()->index(25, 0).data().toString() == QStringLiteral("小岛电台：回复： 谢谢！"),
+          "only a visible reply with a target gets the prefix");
+    auto geometry = [&] { return QList<QRect>{row->geometry(), chat->geometry(), activity->geometry()}; };
+    const auto before = geometry();
+    input->setText("hello");
+    send->click();
+    settle();
+    check(feedback->isVisible() && geometry() == before, "sending does not shift the input or histories");
+    service.danmakuSendFinished(true, QStringLiteral("已发送"));
+    settle();
+    check(feedback->isVisible() && feedback->text() == QStringLiteral("已发送") &&
+          chat->rect().contains(feedback->geometry()) && geometry() == before && input->text().isEmpty(),
+          "success appears inside chat without moving the controls");
+    const auto toast = feedback->geometry();
+    auto *bar = chat->verticalScrollBar();
+    bar->triggerAction(QAbstractSlider::SliderPageStepSub);
+    settle();
+    check(bar->value() < bar->maximum(), "the chat actually scrolls during the acknowledgement");
+    check(feedback->geometry() == toast, "the acknowledgement stays in place while scrolling chat");
+    chat->scrollToBottom();
+    settle();
+    const auto previewDir = qEnvironmentVariable("LIVEHIME_UI_SCREENSHOTS");
+    if (!previewDir.isEmpty()) {
+        QDir().mkpath(previewDir);
+        dock->grab().save(previewDir + "/danmaku-sent.png");
+    }
+    input->setText("next draft");
+    settle(2700);
+    check(feedback->isHidden() && input->text() == "next draft" && geometry() == before,
+          "the acknowledgement expires without touching the new draft or layout");
+    send->click();
+    service.danmakuSendFinished(false, QStringLiteral("发送结果未确认，请先查看弹幕记录。"));
+    settle();
+    check(feedback->isVisible() && input->text() == "next draft" && geometry() == before,
+          "failed send retains draft and displays the error without resizing chat");
+    send->click();
+    auto *expiry = feedback->findChild<QTimer *>();
+    check(expiry && !expiry->isActive() && feedback->text() == QStringLiteral("发送中…"),
+          "retry cancels the previous feedback timeout");
+    service.danmakuSendFinished(true, QStringLiteral("已发送"));
+    service.contextChanged();
+    check(feedback->isHidden() && feedback->text().isEmpty(), "a room change clears pending send feedback");
+}
+
 static void checkSignedOutDanmaku() {
     QTemporaryDir settings;
     RoomRealtime service(nullptr);
@@ -569,7 +645,19 @@ static void checkSettingsWheel(QWidget *panel) {
     toggle->click();
 }
 
-static void checkOnlineRanking(LiveController &controller) {
+static bool opensRankMenu(QListView *view, QPoint pos) {
+    QContextMenuEvent event(QContextMenuEvent::Mouse, pos, view->viewport()->mapToGlobal(pos));
+    QApplication::sendEvent(view->viewport(), &event);
+    auto *menu = view->findChild<QMenu *>("chatUserMenu");
+    const bool visible = menu && menu->isVisible();
+    if (menu) {
+        menu->close();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+    return visible;
+}
+
+static void checkRankings(LiveController &controller) {
     QTemporaryDir dir;
     QStringList avatars;
     for (int i = 0; i < 8; ++i)
@@ -601,7 +689,7 @@ static void checkOnlineRanking(LiveController &controller) {
     auto *list = dock->findChild<QListView *>("audienceRanking");
     auto *tabs = dock->findChild<QTabBar *>("audienceMaster");
     auto *footer = dock->findChild<QLabel *>("audienceSummary");
-    const auto *model = list ? dynamic_cast<AudienceRankModel *>(list->model()) : nullptr;
+    auto *model = list ? dynamic_cast<AudienceRankModel *>(list->model()) : nullptr;
     check(model && model->rowCount() == 8 && tabs && tabs->count() == 5 && footer && footer->text().contains('8'),
           "online audience uses a ranked list, category tabs and the returned viewer count");
     if (tabs && tabs->count() == 5)
@@ -619,6 +707,48 @@ static void checkOnlineRanking(LiveController &controller) {
     if (!dirName.isEmpty()) {
         QDir().mkpath(dirName);
         dock->grab().save(dirName + "/online-ranking.png");
+    }
+    auto *sort = dock->findChild<QPushButton *>("audienceSecondary");
+    const auto choices = audienceChoices({});
+    for (int i = 0; i < choices.size(); ++i) {
+        tabs->setCurrentIndex(i);
+        for (int j = 0; j < choices[i].switches.size(); ++j) {
+            if (j) sort->click();
+            list->doItemsLayout();
+            const auto row = list->visualRect(model->index(0));
+            check(opensRankMenu(list, row.topLeft() + QPoint(1, 1)) &&
+                  opensRankMenu(list, row.bottomLeft() + QPoint(row.width() / 2, -3)) &&
+                  opensRankMenu(list, row.bottomRight() - QPoint(1, 1)),
+                  "rank, badges, score and padding open the viewer menu on every audience sort");
+        }
+    }
+    check(!opensRankMenu(list, list->visualRect(model->index(7)).topLeft() + QPoint(2, 2)),
+          "anonymous viewers have no row menu");
+    model->setAvatarsVisible(false);
+    model->replace({model->row(0)}, true);
+    list->doItemsLayout();
+    const auto lastRow = list->visualRect(model->index(0));
+    check(opensRankMenu(list, lastRow.topRight() + QPoint(-2, 4)) &&
+          !opensRankMenu(list, lastRow.bottomRight() - QPoint(2, 2)) &&
+          !opensRankMenu(list, lastRow.bottomLeft() + QPoint(5, 8)),
+          "hiding avatars keeps the full row active but excludes the footer and empty space");
+
+    windows.showWindow(2);
+    auto *guard = windows.dockWidget(2);
+    guard->resize(320, 560);
+    auto *guardList = guard->findChild<QListView *>("guardRanking");
+    auto *master = guard->findChild<QComboBox *>("guardMaster");
+    auto *metric = guard->findChild<QPushButton *>("guardSecondary");
+    settle();
+    for (int i = 0; i < 4; ++i) {
+        if (i < 3) master->setCurrentIndex(i);
+        else metric->click();
+        service.guardChanged();
+        guardList->doItemsLayout();
+        const auto row = guardList->visualRect(guardList->model()->index(0, 0));
+        check(opensRankMenu(guardList, row.bottomRight() - QPoint(1, 1)) &&
+              !opensRankMenu(guardList, guardList->visualRect(guardList->model()->index(1, 0)).center()),
+              "every guard ranking opens the menu across the full row only for identified viewers");
     }
 }
 
@@ -702,9 +832,12 @@ static void checkThemeChanges(LiveController &controller) {
         check(colors.surface == window && colors.giftAction != colors.giftName &&
               colors.contrast(colors.giftAction, colors.card) >= 4.5 &&
               colors.contrast(colors.giftName, colors.card) >= 4.5 &&
+              colors.contrast(colors.followAction, colors.card) >= 4.5 &&
+              colors.followAction.red() > colors.followAction.green() &&
+              colors.followAction.green() > colors.followAction.blue() &&
               colors.contrast(colors.entryStart, colors.card) >= 4.5 &&
               colors.contrast(colors.badgeText(colors.badge(primary)), colors.badge(primary)) >= 4.5,
-              "gift, entry and badge lettering stays readable with the new host palette");
+              "gift, orange follow, entry and badge lettering stays readable with the new host palette");
         check(gift.isValid() && chat->model()->rowCount() == 1,
               "theme changes preserve existing messages and model indices");
         return colors.accent;
@@ -771,7 +904,11 @@ static void checkInlineGift(LiveController &controller) {
     const auto previewDir = qEnvironmentVariable("LIVEHIME_UI_SCREENSHOTS");
     const QJsonObject entry{{"msg_type", 1}, {"uid", 42}, {"uname", name}, {"fans_medal", gift.value("medal_info")},
                             {"tail_text", QStringLiteral("粉丝团")}};
-    service.events({QJsonObject{{"cmd", "INTERACT_WORD"}, {"data", entry}}});
+    auto follow = entry;
+    follow.insert("msg_type", 2);
+    follow.insert("uname", QStringLiteral("小岛电台"));
+    service.events({QJsonObject{{"cmd", "INTERACT_WORD"}, {"data", entry}},
+                    QJsonObject{{"cmd", "INTERACT_WORD"}, {"data", follow}}});
     settle();
     auto *entries = dock->findChild<QListView *>("antiHistory");
     const auto arrival = entries->model()->index(0, 0);
@@ -780,6 +917,12 @@ static void checkInlineGift(LiveController &controller) {
           entryText.contains(QStringLiteral("进入直播间")) && entryText.endsWith(QStringLiteral("粉丝团")) &&
           !arrival.data(DisplayListModel::ChatSpansRole).value<QList<ChatSpan>>().isEmpty(),
           "entry card shows the supplied fan badge, nickname, entry action and trailing room label");
+    const auto followed = entries->model()->index(1, 0);
+    const auto followSpans = followed.data(DisplayListModel::ChatSpansRole).value<QList<ChatSpan>>();
+    check(followSpans.size() == 4 && followSpans[2].kind == ChatSpan::FollowAction &&
+          followed.data().toString().mid(followSpans[2].start, followSpans[2].length) == QStringLiteral("关注了主播") &&
+          followSpans[3].kind == ChatSpan::EntryLabel,
+          "only the follow action receives emphasis between the nickname and trailing label");
     if (!previewDir.isEmpty()) {
         const QPixmap sample(qEnvironmentVariable("LIVEHIME_UI_GIFT_IMAGE"));
         if (!sample.isNull()) cache.storePreview(url, DisplayAssetCache::Usage::Emote, sample);
@@ -855,7 +998,7 @@ static void checkDanmakuEmotes(LiveController &controller) {
     const QString body = QStringLiteral("😀") + first + second + first + QStringLiteral("   ") + unknown;
     const QJsonObject definitions{{first, QJsonObject{{"url", urlA}, {"descript", first}}},
                                   {second, QJsonObject{{"url", urlB}, {"descript", second}}}};
-    const QJsonObject extra{{"show_reply", true}, {"emots", definitions}};
+    const QJsonObject extra{{"show_reply", true}, {"reply_mid", 0}, {"reply_uname", ""}, {"emots", definitions}};
     QJsonArray meta;
     for (int i = 0; i < 15; ++i) meta.append(0);
     const QJsonObject base{{"face", "https://i2.hdslb.com/bfs/face/avatar.png"}};
@@ -866,15 +1009,15 @@ static void checkDanmakuEmotes(LiveController &controller) {
     const auto row = view->model()->index(0, 0);
     const auto text = row.data().toString();
     const auto spans = row.data(DisplayListModel::EmotesRole).value<QList<DanmakuEmote>>();
-    check(text == user + QStringLiteral("：回复： ") + body && spans.size() == 3,
-          "reply and username stay in display text alongside three inline emotes");
+    check(text == user + QStringLiteral("：") + body && spans.size() == 3,
+          "show_reply without a target is ordinary chat, including messages with inline emotes");
     if (spans.size() != 3) return;
     const qsizetype start = text.size() - body.size() + QStringLiteral("😀").size();
     check(spans[0].start == start && spans[0].length == first.size() && spans[0].url == urlA &&
           spans[1].start == start + first.size() && spans[1].length == second.size() && spans[1].url == urlB &&
           spans[2].start == start + first.size() + second.size() && spans[2].length == first.size() &&
           spans[2].url == urlA && !spans[0].standalone && !spans[1].standalone && !spans[2].standalone,
-          "emote spans skip the username token, reply prefix and surrogate pair and retain repetitions");
+          "emote spans skip the username token and surrogate pair and retain repetitions");
     const auto missing = row.data(DisplayListModel::EmoteImagesRole).toMap();
     const auto avatar = row.data(Qt::DecorationRole).value<QPixmap>();
     for (int i = 0; i < 60 && !(requests.contains("i0.hdslb.com") && requests.contains("i1.hdslb.com")); ++i)
@@ -1065,7 +1208,7 @@ static void checkNarrowChatPreview(LiveController &controller) {
     while (meta.size() < 16) meta.append(QJsonValue::Null);
     meta[12] = 1;
     meta[13] = QJsonObject{{"url", emoteUrl}};
-    meta[15] = QJsonObject{{"user", user}, {"extra", QJsonObject{{"show_reply", true}}}};
+    meta[15] = QJsonObject{{"user", user}, {"extra", QJsonObject{{"show_reply", true}, {"reply_mid", "123"}}}};
     const QJsonArray info{meta, QStringLiteral("[晚安猫]"), QJsonArray{42, name}, QJsonArray{12, QStringLiteral("海边电台听友")}};
     service.events({QJsonObject{{"cmd", "DANMU_MSG"}, {"info", info}}});
     settle();
@@ -1465,13 +1608,14 @@ int main(int argc, char **argv) {
     checkDockFocus(service);
     checkLiveHighlights(controller);
     checkInteractionSplitter(controller);
-    checkOnlineRanking(controller);
+    checkRankings(controller);
     checkThemeChanges(controller);
     checkInlineGift(controller);
     checkChatIdentityAndActions(controller);
     checkNarrowChatPreview(controller);
     checkDanmakuEmotes(controller);
     checkLockedDanmaku(service);
+    checkDanmakuFeedback(controller);
     checkSignedOutDanmaku();
     {
         QMainWindow host;

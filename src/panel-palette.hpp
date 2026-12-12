@@ -10,7 +10,7 @@ namespace livehime {
 // Keep semantic colors out of stored chat and ranking rows so existing rows recolor too.
 struct PanelPalette {
     QColor surface, card, text, muted, accent, hover, divider;
-    QColor giftAction, giftName, entryStart, entryEnd, connected, retrying;
+    QColor giftAction, giftName, followAction, entryStart, entryEnd, connected, retrying;
 
     static QColor mix(QColor from, QColor to, qreal amount) {
         return QColor::fromRgb(qRound(from.red() + (to.red() - from.red()) * amount),
@@ -62,6 +62,7 @@ struct PanelPalette {
         giftAction = readable(mix(muted, accent, .35), card, text);
         // Muted amber keeps gifts recognizable even in a monochrome OBS theme.
         giftName = readable(mix(QColor("#eabc48"), text, .18), card, text);
+        followAction = readable(QColor("#ff9138"), card, text);
         entryStart = accent;
         entryEnd = readable(mix(accent, text, .48), card, text);
         connected = mix(surface, QColor("#39a775"), .27);

@@ -302,6 +302,14 @@ jobs:
             if ($records.Count -ne 1 -or $actual -cne $records[0].sha256) { throw "Asset verification failed: $name" }
           }
           @(
+            if ($env:RELEASE_VERSION -in @('0.4.11', '0.4.12-beta.1')) {
+              '- 普通弹幕不再误显示「回复：」，实际回复保留标识。'
+              '- 新关注用橙色粗体显示，深色和浅色主题下都会调整对比度。'
+              '- 安装器会检查 bin\64bit\obs64.exe，首次安装时自动填写插件目录并拦截错误路径。升级沿用原位置，之前装错目录的用户请先卸载旧插件再重新安装。'
+              '- 「已发送」在聊天区顶部显示约 2.5 秒，不会挤动输入框或改变列表高度。'
+              '- 房间观众和大航海的所有榜单都支持整行右键，包括排名、勋章、分数和行内空白。'
+              ''
+            }
             if ($env:RELEASE_VERSION -eq '0.4.6') {
               '- 修复安装器拒绝 OBS Studio 33.0.3 的问题。64 位 OBS Studio 33 及更高版本可安装，OBS 和 Qt 的补丁更新也可继续原位升级插件。'
               ''
@@ -335,7 +343,7 @@ jobs:
             }
             "Requires OBS Studio 33 or later on Windows x64. Built with OBS Studio $($report.obsVersion) and Qt $($report.qtVersion).",
             '',
-            'Close all OBS instances and run the setup EXE with administrator approval. It installs the shared plugin under ProgramData/obs-studio/plugins/livehime-obs. The ZIP keeps the legacy layout for portable OBS.',
+            'Close OBS and run the setup EXE. Setup selects the shared ProgramData directory for standard installations or the local plugins directory when it detects a portable OBS installation. The ZIP keeps the legacy layout.',
             '',
             '从 0.4.0 起，已启用自动更新的插件会优先通过国内 npm 镜像下载更新。正常退出所有 OBS 实例后，安装向导会打开。',
             '',

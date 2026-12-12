@@ -78,8 +78,8 @@ chinesesimp.SelectObsDetails=选择包含 bin\64bit\obs64.exe 的目录。升级
 english.SelectObsDetails=Choose the directory containing bin\64bit\obs64.exe. Upgrades keep the existing plugin location.
 chinesesimp.SelectBundle=选择插件目录（通常保留默认位置）
 english.SelectBundle=Select the plugin bundle directory (normally keep the default)
-chinesesimp.SelectBundleDetails=标准位置为 ProgramData\obs-studio\plugins\livehime-obs，所有用户共享。最后一级必须为 livehime-obs。便携版可使用其 OBS 目录下的 plugins\livehime-obs。
-english.SelectBundleDetails=The standard shared location is ProgramData\obs-studio\plugins\livehime-obs. The final folder must be named livehime-obs. A portable OBS can use plugins\livehime-obs inside its OBS directory.
+chinesesimp.SelectBundleDetails=已根据上一步的 OBS 目录填写插件位置。标准版使用 ProgramData 下的共享目录，便携版使用所选 OBS 下的 plugins\livehime-obs。
+english.SelectBundleDetails=Setup filled in the plugin location for the selected OBS. Standard installations use ProgramData. Portable installations use plugins\livehime-obs under the selected OBS directory.
 chinesesimp.MissingObs=未找到 OBS：%1。请在 OBS 目录页选择含 bin\64bit\obs64.exe 的安装目录。
 english.MissingObs=OBS was not found at %1. On the OBS directory page, select the installation containing bin\64bit\obs64.exe.
 chinesesimp.WrongObs=请选择 64 位 OBS Studio 33 或更高版本的安装目录。
@@ -88,6 +88,8 @@ chinesesimp.MissingQt=所选 OBS 目录缺少 bin\64bit\Qt6Core.dll。请选择�
 english.MissingQt=The selected directory is missing bin\64bit\Qt6Core.dll. Select a complete OBS installation.
 chinesesimp.WrongBundleName=插件目录的最后一级必须为 livehime-obs；请勿选择 OBS 安装根目录。
 english.WrongBundleName=The plugin bundle folder must be named livehime-obs. Do not select the OBS installation root.
+chinesesimp.WrongBundleLocation=所选 OBS 无法从此目录加载插件。请使用 %1。如需安装到其他 OBS，请返回上一步，选择包含 bin\64bit\obs64.exe 的目录。
+english.WrongBundleLocation=The selected OBS cannot load plugins from this directory. Use %1. For a different OBS installation, go back and select its directory containing bin\64bit\obs64.exe.
 chinesesimp.AdminDirectory=此共享或受保护目录需要管理员安装：%1。请取消安装，正常重新运行安装器并允许管理员权限；不要使用 /CURRENTUSER 参数。
 english.AdminDirectory=Administrative installation is required for this shared or protected directory: %1. Cancel and run Setup normally with administrator permission; do not use /CURRENTUSER.
 chinesesimp.NoWriteAccess=无法写入插件目录的已有父目录：%1。请检查目录权限或使用标准共享位置，再重试。安装器不会更改目录权限。
@@ -264,12 +266,6 @@ begin
   else Result := ExpandConstant('{app}\installer');
 end;
 
-function DefaultInstallDirectory(Param: String): String;
-begin
-  Result := RegisteredInstallRoot();
-  if Result = '' then Result := ExpandConstant('{commonappdata}\obs-studio\plugins\livehime-obs');
-end;
-
 function PathWithin(const Path, Parent: String): Boolean;
 var
   NormalPath, NormalParent: String;
@@ -418,6 +414,18 @@ begin
     FileExists(Prefix + 'portable_mode.txt') or FileExists(Prefix + 'obs_portable_mode.txt');
 end;
 
+function ActiveBundleRoot(const ObsRoot: String): String;
+begin
+  if IsPortableRoot(ObsRoot) then Result := AddBackslash(ObsRoot) + 'plugins\livehime-obs'
+  else Result := ExpandConstant('{commonappdata}\obs-studio\plugins\livehime-obs');
+end;
+
+function DefaultInstallDirectory(Param: String): String;
+begin
+  Result := RegisteredInstallRoot();
+  if Result = '' then Result := ActiveBundleRoot(DefaultObsRoot());
+end;
+
 function OtherBundleError(const CandidateRoot, BundleRoot: String): String;
 var
   Candidate: String;
@@ -431,7 +439,7 @@ end;
 
 function DuplicatePluginError(const ObsRoot, BundleRoot: String): String;
 var
-  Candidate, ActiveBundle, UserPath: String;
+  Candidate, UserPath: String;
 begin
   Result := '';
   Candidate := AddBackslash(ObsRoot) + 'obs-plugins\64bit\livehime-obs.dll';
@@ -447,9 +455,7 @@ begin
       Exit;
     end;
   end;
-  if IsPortableRoot(ObsRoot) then ActiveBundle := AddBackslash(ObsRoot) + 'plugins\livehime-obs'
-  else ActiveBundle := ExpandConstant('{commonappdata}\obs-studio\plugins\livehime-obs');
-  Result := OtherBundleError(ActiveBundle, BundleRoot);
+  Result := OtherBundleError(ActiveBundleRoot(ObsRoot), BundleRoot);
   if Result <> '' then Exit;
   UserPath := GetEnv('OBS_PLUGINS_PATH');
   if UserPath <> '' then Result := OtherBundleError(AddBackslash(UserPath) + 'livehime-obs', BundleRoot);
@@ -463,7 +469,9 @@ begin
   end;
 end;
 
-function BundleLocationError(const BundleRoot: String): String;
+function BundleLocationError(const ObsRoot, BundleRoot: String): String;
+var
+  Expected, UserPath: String;
 begin
   Result := '';
   if IsLegacyLayout() and not AdoptingLegacyZip then Exit;
@@ -473,8 +481,18 @@ begin
   end;
   if (not IsAdminInstallMode) and
     (SharedBundle(BundleRoot) or PathWithin(BundleRoot, ExpandConstant('{commonpf64}')) or
-     PathWithin(BundleRoot, ExpandConstant('{commonpf32}'))) then
+     PathWithin(BundleRoot, ExpandConstant('{commonpf32}'))) then begin
     Result := FmtMessage(CustomMessage('AdminDirectory'), [BundleRoot]);
+    Exit;
+  end;
+  { Registered upgrades and ZIP updates are already pinned to their original paths. }
+  if RegisteredRoot <> '' then Exit;
+  Expected := ActiveBundleRoot(ObsRoot);
+  if NormalizedPath(BundleRoot) = NormalizedPath(Expected) then Exit;
+  UserPath := GetEnv('OBS_PLUGINS_PATH');
+  if (UserPath <> '') and
+    (NormalizedPath(BundleRoot) = NormalizedPath(AddBackslash(UserPath) + 'livehime-obs')) then Exit;
+  Result := FmtMessage(CustomMessage('WrongBundleLocation'), [Expected]);
 end;
 
 function ProbeExistingParent(const Destination: String): String;
@@ -538,7 +556,7 @@ begin
     Exit;
   end;
   Result := HostCompatibilityError(ObsRoot);
-  if Result = '' then Result := BundleLocationError(BundleRoot);
+  if Result = '' then Result := BundleLocationError(ObsRoot, BundleRoot);
   if Result = '' then Result := DuplicatePluginError(ObsRoot, BundleRoot);
   if Result = '' then Result := BundleWriteError(BundleRoot);
 end;
@@ -582,8 +600,11 @@ var
   Error: String;
 begin
   Error := '';
-  if CurPageID = ObsDirectoryPage.ID then Error := HostCompatibilityError(SelectedObsRoot(''))
-  else if CurPageID = wpSelectDir then Error := TargetError(SelectedObsRoot(''), WizardDirValue);
+  if CurPageID = ObsDirectoryPage.ID then begin
+    Error := HostCompatibilityError(SelectedObsRoot(''));
+    if (Error = '') and (RegisteredRoot = '') and (ExpandConstant('{param:DIR|}') = '') then
+      WizardForm.DirEdit.Text := ActiveBundleRoot(SelectedObsRoot(''));
+  end else if CurPageID = wpSelectDir then Error := TargetError(SelectedObsRoot(''), WizardDirValue);
   Result := Error = '';
   if not Result then begin
     Log(Error);
