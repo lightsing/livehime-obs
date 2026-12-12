@@ -203,7 +203,14 @@ function Invoke-Package($Fixture, [string]$Label, [switch]$Uninstall, [switch]$D
                         '/NORESTARTAPPLICATIONS', "/OBSDIR=`"$($Fixture.host.root)`"")
         if (!$DefaultBundle) { $arguments += "/DIR=`"$Root`"" }
     }
-    $process = Start-Process -FilePath $executable -ArgumentList $arguments -PassThru -WindowStyle Hidden
+    # External test bundles must be actual OBS search paths. Only the child inherits the override.
+    $previousPath = $env:OBS_PLUGINS_PATH
+    try {
+        $env:OBS_PLUGINS_PATH = if ($Fixture.PSObject.Properties['pluginsPath']) { $Fixture.pluginsPath } else { $null }
+        $process = Start-Process -FilePath $executable -ArgumentList $arguments -PassThru -WindowStyle Hidden
+    } finally {
+        $env:OBS_PLUGINS_PATH = $previousPath
+    }
     if (!$process.WaitForExit($InstallerTimeoutSeconds * 1000)) {
         $invocations.Add([pscustomobject]@{ label = $Label; target = $Root; log = $log; pid = $process.Id; timedOut = $true })
         throw "Installer did not exit within $InstallerTimeoutSeconds seconds. Its PID $($process.Id) was not killed. Inspect $log before closing it."
@@ -273,8 +280,9 @@ function New-ObsFixture([string]$Name, [string]$HostBinary, [string]$QtBinary, [
     return [pscustomobject]@{ root = $root; sentinels = $sentinels }
 }
 
-function New-BundleFixture([string]$Name, $HostFixture) {
-    $root = Get-FixturePath $runRoot "bundles/$Name/livehime-obs"
+function New-BundleFixture([string]$Name, $HostFixture, [switch]$Portable) {
+    $root = if ($Portable) { Get-FixturePath $HostFixture.root 'plugins/livehime-obs' }
+            else { Get-FixturePath $runRoot "bundles/$Name/livehime-obs" }
     $sentinels = @{}
     foreach ($relative in @('user-added-note.txt', 'data/user-added-note.txt', 'data/custom/keep.txt')) {
         $path = Get-FixturePath $root $relative
@@ -284,6 +292,7 @@ function New-BundleFixture([string]$Name, $HostFixture) {
     }
     return [pscustomobject]@{
         root = $root; host = $HostFixture; sentinels = $sentinels
+        pluginsPath = $(if (!$Portable) { [IO.Path]::GetDirectoryName($root) })
         hostSnapshot = Get-TreeSnapshot $HostFixture.root
     }
 }
@@ -390,7 +399,9 @@ function Assert-Installed($Fixture) {
     Assert-True (!(Test-Path -LiteralPath (Get-FixturePath $Fixture.root 'data/obs-plugins'))) 'Bundle contains nested legacy plugin data.'
     Assert-Sentinels $Fixture
     Assert-Sentinels $Fixture.host
-    Assert-True ((Get-TreeSnapshot $Fixture.host.root) -ceq $Fixture.hostSnapshot) 'Installation wrote into the selected OBS host.'
+    if ($Fixture.pluginsPath) {
+        Assert-True ((Get-TreeSnapshot $Fixture.host.root) -ceq $Fixture.hostSnapshot) 'External installation wrote into the selected OBS host.'
+    }
     Assert-RegistryIsolation
     return @($ownedFiles.Keys) + @($manifestRelative, $uninstallerRelative, 'installer/unins000.dat', 'data/install-state.ini')
 }
@@ -471,10 +482,34 @@ try {
     $redirect = New-BundleFixture 'different-upgrade-destination' $mainHost
     $legacy = New-BundleFixture 'legacy-zip-layout' (New-ObsFixture 'legacy-zip-host' $validHost $validQt)
 
-    Invoke-Case 'reject missing OBS' { Assert-RejectedInstall $missing 'missing-obs' }
+    Invoke-Case 'reject missing OBS' { Assert-RejectedInstall $missing 'missing-obs' 'OBS was not found at' }
     Invoke-Case 'reject unsupported OBS version' { Assert-RejectedInstall $wrong 'wrong-obs-version' }
     Invoke-Case 'reject x86 executable' { Assert-RejectedInstall $x86 'wrong-architecture' }
     Invoke-Case 'reject missing Qt runtime' { Assert-RejectedInstall $missingQt 'missing-qt' }
+    Invoke-Case 'reject a correctly named folder outside the selected OBS search paths' {
+        $misplaced = [pscustomobject]@{ root = $redirect.root; host = $mainHost }
+        Assert-RejectedInstall $misplaced 'misplaced-bundle' 'cannot load plugins from this directory'
+    }
+    Invoke-Case 'reject the plugins folder of another portable OBS' {
+        $different = [pscustomobject]@{ root = Get-FixturePath $otherHost.root 'plugins/livehime-obs'; host = $mainHost }
+        Assert-RejectedInstall $different 'different-portable-host' 'cannot load plugins from this directory'
+    }
+    Invoke-Case 'reject an arbitrary plugin directory for a standard OBS host' {
+        $standard = New-ObsFixture 'standard' $validHost $validQt
+        Remove-Item -LiteralPath (Get-FixturePath $standard.root 'portable_mode.txt')
+        $misplaced = [pscustomobject]@{ root = $redirect.root; host = $standard }
+        Assert-RejectedInstall $misplaced 'misplaced-standard' 'obs-studio\plugins\livehime-obs'
+    }
+    $portable = New-BundleFixture 'portable-default' (New-ObsFixture 'portable-default' $validHost $validQt) -Portable
+    Invoke-Case 'select the portable plugin path automatically without DIR or an environment override' {
+        Assert-True ((Invoke-Package $portable 'portable-default' -DefaultBundle) -eq 0) 'Portable default installation failed.'
+        $null = Assert-Installed $portable
+    }
+    Invoke-Case 'uninstall the default portable bundle without changing unrelated OBS files' {
+        $ownedFiles = Assert-Installed $portable
+        Assert-True ((Invoke-Package $portable 'portable-uninstall' -Uninstall) -eq 0) 'Portable uninstall failed.'
+        Assert-Uninstalled $portable $ownedFiles
+    }
 
     foreach ($protectedRoot in @(
         [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData),
@@ -570,7 +605,7 @@ try {
                 New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($duplicate)) | Out-Null
                 [IO.File]::WriteAllText($duplicate, 'SYNTHETIC duplicate plugin; never loaded')
                 $fixture = New-BundleFixture "portable-duplicate-$scenario" $portableHost
-                Assert-RejectedInstall $fixture "portable-duplicate-$scenario"
+                Assert-RejectedInstall $fixture "portable-duplicate-$scenario" 'another active copy'
                 Assert-Sentinels $portableHost
             }
         }
@@ -590,6 +625,15 @@ try {
         Assert-OwnedObsAlive $otherProcess
     }
     Stop-OwnedObs $otherProcess
+    Invoke-Case 'recheck obs64.exe when upgrading a registered installation' {
+        $hostExe = Get-FixturePath $mainHost.root 'bin/64bit/obs64.exe'
+        Rename-Item -LiteralPath $hostExe -NewName 'obs64.fixture'
+        try {
+            Assert-RejectedInstall $main 'missing-registered-host' 'OBS was not found at'
+        } finally {
+            Rename-Item -LiteralPath (Get-FixturePath $mainHost.root 'bin/64bit/obs64.fixture') -NewName 'obs64.exe'
+        }
+    }
     Invoke-Case 'keep the registered bundle after OBS and its Qt runtime update in place' {
         Copy-Item -LiteralPath $minorHost -Destination (Get-FixturePath $mainHost.root 'bin/64bit/obs64.exe') -Force
         Copy-Item -LiteralPath $newerQt -Destination (Get-FixturePath $mainHost.root 'bin/64bit/Qt6Core.dll') -Force

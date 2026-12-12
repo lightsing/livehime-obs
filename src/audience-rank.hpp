@@ -71,13 +71,9 @@ class AudienceRankDelegate final : public QStyledItemDelegate {
         const int height = rowHeight(o.fontMetrics);
         return {o.rect.width(), height + (isLast(idx) ? height / 2 : 0)};
     }
-    bool hitsSender(const QModelIndex &idx, const QRect &rect, QPoint point, const QFont &font) const {
-        if (!idx.isValid()) return false;
-        const auto &r = model_.row(idx.row());
-        QFontMetrics metrics(font);
-        auto g = geometry(rect, metrics, r);
-        return (model_.showAvatars() && g.face.contains(point)) ||
-               QRect(g.name.topLeft(), QSize(qMin(g.name.width(), metrics.horizontalAdvance(r.name)), g.name.height())).contains(point);
+    // The last item also contains a footer. Only its highlighted row belongs to the viewer.
+    static QRect viewerRect(const QRect &rect, const QFontMetrics &fm) {
+        return QRect(rect.topLeft(), QSize(rect.width(), rowHeight(fm)));
     }
     void paint(QPainter *p, const QStyleOptionViewItem &o, const QModelIndex &idx) const override {
         const auto &colors = PanelPalette::current();
@@ -89,7 +85,7 @@ class AudienceRankDelegate final : public QStyledItemDelegate {
         p->setRenderHint(QPainter::SmoothPixmapTransform);
         p->setFont(o.font);
         if (o.state.testFlag(QStyle::State_MouseOver))
-            p->fillRect(QRect(o.rect.topLeft(), QSize(o.rect.width(), rowHeight(o.fontMetrics))), colors.hover);
+            p->fillRect(viewerRect(o.rect, o.fontMetrics), colors.hover);
         const int rank = r.rank.toInt();
         if (rank >= 1 && rank <= 3) {
             auto f = badgeFont(o.font);
@@ -196,7 +192,7 @@ class AudienceRankDelegate final : public QStyledItemDelegate {
 
 class AudienceRankView final : public QListView {
   public:
-    explicit AudienceRankView(AudienceRankModel &model) : delegate_(new AudienceRankDelegate(model, this)) {
+    explicit AudienceRankView(AudienceRankModel &model) {
         setObjectName("audienceRanking");
         setAccessibleName(QStringLiteral("房间观众榜单"));
         setFrameShape(QFrame::NoFrame);
@@ -205,7 +201,7 @@ class AudienceRankView final : public QListView {
         setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
         setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         setModel(&model);
-        setItemDelegate(delegate_);
+        setItemDelegate(new AudienceRankDelegate(model, this));
     }
     std::function<void(const DisplaySender &, QPoint)> userMenu;
   protected:
@@ -213,14 +209,12 @@ class AudienceRankView final : public QListView {
         const auto point = viewport()->mapFromGlobal(event->globalPos());
         const auto idx = indexAt(point);
         const auto sender = idx.data(DisplayListModel::SenderRole).value<DisplaySender>();
-        if (userMenu && sender.uid > 0 && delegate_->hitsSender(idx, visualRect(idx), point, font())) {
+        if (userMenu && sender.uid > 0 && AudienceRankDelegate::viewerRect(visualRect(idx), fontMetrics()).contains(point)) {
             userMenu(sender, event->globalPos());
             event->accept();
         } else {
             QListView::contextMenuEvent(event);
         }
     }
-  private:
-    AudienceRankDelegate *delegate_;
 };
 } // namespace livehime

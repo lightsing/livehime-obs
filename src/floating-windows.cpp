@@ -239,7 +239,8 @@ static ChatLine chatHeader(const QJsonObject &user, qint64 glory, QString medal,
     line.add(ChatSpan::Nickname, privateDisplayName(user));
     return line;
 }
-static ChatLine activityLine(const QJsonObject &user, const QString &action, bool showMedal, const QString &time = {}) {
+enum class Activity { Entry, Follow, Share, Like, Other };
+static ChatLine activityLine(const QJsonObject &user, Activity action, bool showMedal, const QString &time = {}) {
     const auto medal = showMedal ? user.value("fans_medal").toObject() : QJsonObject{};
     auto line = chatHeader(user, 0, medal.value("medal_name").toString(), positiveId(medal.value("medal_level")),
                            positiveId(medal.value("medal_color_start")));
@@ -248,7 +249,14 @@ static ChatLine activityLine(const QJsonObject &user, const QString &action, boo
         nickname.kind = ChatSpan::EntryName;
         nickname.badgeColor = QColor::fromString(user.value("uname_color").toString());
     }
-    line.text += ' ' + action;
+    line.text += ' ';
+    switch (action) {
+    case Activity::Entry: line.text += QStringLiteral("进入直播间"); break;
+    case Activity::Follow: line.add(ChatSpan::FollowAction, QStringLiteral("关注了主播")); break;
+    case Activity::Share: line.text += QStringLiteral("分享"); break;
+    case Activity::Like: line.text += QStringLiteral("点赞"); break;
+    case Activity::Other: line.text += QStringLiteral("互动"); break;
+    }
     const auto tail = user.value("tail_text").toString().trimmed().left(64);
     if (!mystery(user) && !tail.isEmpty()) {
         line.text += ' ';
@@ -552,6 +560,9 @@ class WrappedHistoryDelegate final : public QStyledItemDelegate {
                         pos = span.start + span.length;
                         continue;
                     }
+                } else if (span.kind == ChatSpan::FollowAction) {
+                    format.setForeground(colors.followAction);
+                    format.setFontWeight(QFont::Bold);
                 } else {
                     format.setForeground(span.kind == ChatSpan::GiftAction ? colors.giftAction :
                                          span.kind == ChatSpan::GiftName ? colors.giftName : colors.muted);
@@ -639,7 +650,7 @@ class EntryHistoryModel final : public QAbstractListModel {
             const QJsonObject actor{{"uname", entry.name}, {"uid", entry.uid}, {"fans_medal", entry.medal},
                                     {"uname_color", entry.nameColor}, {"tail_text", entry.tailText}, {"is_mystery", entry.anonymous}};
             const auto time = QDateTime::fromSecsSinceEpoch(entry.timestamp).toString(QStringLiteral("MM-dd HH:mm:ss"));
-            lines_.append(activityLine(actor, QStringLiteral("进入直播间"), showMedal, time));
+            lines_.append(activityLine(actor, Activity::Entry, showMedal, time));
         }
         endResetModel();
     }
@@ -670,6 +681,7 @@ class EntryHistoryModel final : public QAbstractListModel {
 class HistoryView final : public QListView {
   public:
     bool pauseOnHover = false, hovered = false;
+    bool wholeRowMenu = false;
     std::function<void()> resume;
     std::function<void()> hoverChanged;
     std::function<void(const DisplaySender &, QPoint)> userMenu;
@@ -694,7 +706,8 @@ class HistoryView final : public QListView {
         const QPoint pos = viewport()->mapFromGlobal(event->globalPos());
         const auto index = indexAt(pos);
         const auto sender = index.data(DisplayListModel::SenderRole).value<DisplaySender>();
-        if (userMenu && sender.uid > 0 && static_cast<WrappedHistoryDelegate *>(itemDelegate())->hitsSender(index, sender, pos)) {
+        if (userMenu && sender.uid > 0 &&
+            (wholeRowMenu || static_cast<WrappedHistoryDelegate *>(itemDelegate())->hitsSender(index, sender, pos))) {
             userMenu(sender, event->globalPos());
             event->accept();
         } else {
@@ -1022,7 +1035,10 @@ struct FloatingWindows::Impl {
                             chatIds.remove(recentChatIds.takeFirst());
                     }
                     ++chatCount;
-                    received.reply = extra.value("show_reply").toBool();
+                    // Ordinary messages can also set show_reply without a reply target.
+                    received.reply = extra.value("show_reply").toBool() &&
+                                     (positiveId(extra.value("reply_mid")) > 0 ||
+                                      !extra.value("reply_uname").toString().trimmed().isEmpty());
                     received.emotes = danmakuEmotes(av(info, 1).toString(), meta, extra);
                     for (const auto &emote : std::as_const(received.emotes)) {
                         if (!emote.url.isEmpty())
@@ -1327,11 +1343,22 @@ struct FloatingWindows::Impl {
         button->setObjectName("danmakuSend");
         danmakuRow = new DanmakuInputRow(docks[0], input, button, layout->parentWidget());
         layout->addWidget(danmakuRow);
+        // Keep the overlay on the view itself. Qt scrolls children of the viewport with the messages.
+        auto *overlay = new QVBoxLayout(messageView);
+        overlay->setSizeConstraint(QLayout::SetNoConstraint);
+        overlay->setContentsMargins(4, 4, 4, 4);
         auto *feedback = new QLabel;
         feedback->setObjectName("danmakuSendStatus");
         feedback->setTextFormat(Qt::PlainText);
+        feedback->setAttribute(Qt::WA_TransparentForMouseEvents);
+        feedback->setAlignment(Qt::AlignCenter);
         feedback->setWordWrap(true);
-        layout->addWidget(feedback);
+        feedback->setStyleSheet(QStringLiteral("QLabel { background: palette(highlight); color: palette(highlighted-text);"
+                                              " border-radius: 8px; padding: 3px 9px; }"));
+        overlay->addWidget(feedback, 0, Qt::AlignTop | Qt::AlignHCenter);
+        auto *expiry = new QTimer(feedback);
+        expiry->setSingleShot(true);
+        QObject::connect(expiry, &QTimer::timeout, feedback, &QWidget::hide);
         auto refresh = [this, input, button] {
             const bool ready = service && service->canSendDanmaku();
             const bool busy = ready && service->sendingDanmaku();
@@ -1340,14 +1367,16 @@ struct FloatingWindows::Impl {
             input->setPlaceholderText(ready ? QStringLiteral("输入弹幕") : QStringLiteral("登录并加载房间后可发弹幕"));
             button->setEnabled(ready && !busy && !input->text().trimmed().isEmpty());
         };
-        auto reset = [input, feedback, refresh] {
+        auto reset = [input, feedback, expiry, refresh] {
+            expiry->stop();
             input->clear();
             feedback->clear();
             feedback->hide();
             refresh();
         };
-        auto submit = [this, input, button, feedback, refresh] {
+        auto submit = [this, input, button, feedback, expiry, refresh] {
             if (!service || !button->isEnabled()) return;
+            expiry->stop();
             feedback->setText(QStringLiteral("发送中…"));
             feedback->show();
             service->sendDanmaku(input->text());
@@ -1357,10 +1386,11 @@ struct FloatingWindows::Impl {
         QObject::connect(input, &QLineEdit::returnPressed, input, submit);
         QObject::connect(button, &QPushButton::clicked, input, submit);
         QObject::connect(service.data(), &RoomRealtime::danmakuSendFinished, input,
-                         [input, feedback, refresh](bool accepted, const QString &message) {
+                         [input, feedback, expiry, refresh](bool accepted, const QString &message) {
             if (accepted) input->clear();
             feedback->setText(message);
             feedback->show();
+            expiry->start(accepted ? 2500 : 6000);
             refresh();
         });
         QObject::connect(service.data(), &RoomRealtime::contextChanged, input, reset);
@@ -1513,7 +1543,9 @@ struct FloatingWindows::Impl {
         l->addWidget(guardMaster);
         l->addWidget(guardSecondary);
         l->addWidget(guardDescription);
-        view(&guard, l);
+        auto *list = view(&guard, l);
+        list->setObjectName("guardRanking");
+        list->wholeRowMenu = true;
         auto refresh = new QPushButton(QStringLiteral("刷新"));
         more = new QPushButton(QStringLiteral("加载更多"));
         l->addWidget(refresh);
@@ -1771,18 +1803,18 @@ struct FloatingWindows::Impl {
                 if (showGifts->isChecked())
                     messages.append(text, {}, 0, {}, displaySender(data), received.sequence);
             } else if (cmd == "INTERACT_WORD" || cmd == "LIKE_INFO_V3_CLICK") {
-                QString kind = QStringLiteral("互动");
-                int t = data.value("msg_type").toInt();
-                if (t == 1)
-                    kind = QStringLiteral("进入直播间");
-                if (t == 2)
-                    kind = QStringLiteral("关注");
-                if (t == 3)
-                    kind = QStringLiteral("分享");
-                if (cmd == "LIKE_INFO_V3_CLICK")
-                    kind = QStringLiteral("点赞");
+                auto kind = Activity::Other;
+                if (cmd == "LIKE_INFO_V3_CLICK") {
+                    kind = Activity::Like;
+                } else {
+                    switch (data.value("msg_type").toInt()) {
+                    case 1: kind = Activity::Entry; break;
+                    case 2: kind = Activity::Follow; break;
+                    case 3: kind = Activity::Share; break;
+                    }
+                }
                 auto line = activityLine(data, kind, showMedal->isChecked());
-                anti.append(line.text, {}, cmd == "INTERACT_WORD" && t == 1 ? received.highlightDeadline : 0,
+                anti.append(line.text, {}, kind == Activity::Entry ? received.highlightDeadline : 0,
                             {}, std::move(line.sender), received.sequence, std::move(line.spans));
             }
         }

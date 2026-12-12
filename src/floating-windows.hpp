@@ -19,7 +19,7 @@ struct DisplaySender {
     QString message;
 };
 struct ChatSpan {
-    enum Kind { Glory, Medal, Nickname, GiftAction, GiftName, EntryName, EntryLabel, EntryTime };
+    enum Kind { Glory, Medal, Nickname, GiftAction, GiftName, EntryName, EntryLabel, EntryTime, FollowAction };
     Kind kind;
     int start, length;
     QString badgeText;
