@@ -3,9 +3,9 @@
 .SYNOPSIS
 Validates the Windows installer using isolated, synthetic OBS installations.
 .DESCRIPTION
-Uses /CURRENTUSER only for isolated test bundles, with explicit /OBSDIR pointing
-at synthetic host fixtures. Normal installation uses the shared ProgramData
-bundle and requests administrator privileges. Requires the fixed
+Uses /CURRENTUSER with explicit /OBSDIR pointing at synthetic host fixtures.
+The fixture build redirects the standard installation roots and the user
+environment key so default installs never affect the real OBS. Requires the fixed
 Livehime OBS uninstall key to be absent in HKCU before starting. No real OBS
 executable, account data, or configuration is copied or launched. The fake OBS
 process is compiled locally, performs no networking, and exits when signalled.
@@ -48,9 +48,12 @@ if ($Workspace.TrimEnd('\') -eq [IO.Path]::GetPathRoot($Workspace).TrimEnd('\'))
 }
 
 $uninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{D39A69EF-8533-4CB2-8A13-770CBCA96340}_is1'
+$initialUserPath = [Environment]::GetEnvironmentVariable('OBS_PLUGINS_PATH', 'User')
 if ($FixtureIdentity) {
     if ([IO.Path]::GetFileName($InstallerPath) -notlike '*-fixture.exe') { throw 'FixtureIdentity requires the dedicated fixture installer.' }
     $uninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7F302FCE-7BA4-4ABE-92CF-62D0937D87AD}_is1'
+    $fixtureEnvironment = 'HKCU:\Software\LivehimeObsInstallerFixture'
+    if (Test-Path -LiteralPath $fixtureEnvironment) { throw 'The fixture environment key already exists. Inspect the previous run first.' }
 }
 $pluginData = 'data'
 $manifestRelative = "$pluginData/install-manifest.json"
@@ -152,6 +155,8 @@ $script:invocationNumber = 0
 $failure = $null
 
 function Assert-RegistryIsolation {
+    Assert-True ([Environment]::GetEnvironmentVariable('OBS_PLUGINS_PATH', 'User') -ceq $initialUserPath) `
+        'The installer changed the real user plugin search path.'
     Assert-True ((ConvertTo-StableJson (Get-UninstallRecord LocalMachine Registry64)) -ceq $machineBefore[0]) `
         'The installer changed the machine-wide 64-bit uninstall registration.'
     Assert-True ((ConvertTo-StableJson (Get-UninstallRecord LocalMachine Registry32)) -ceq $machineBefore[1]) `
@@ -494,11 +499,113 @@ try {
         $different = [pscustomobject]@{ root = Get-FixturePath $otherHost.root 'plugins/livehime-obs'; host = $mainHost }
         Assert-RejectedInstall $different 'different-portable-host' 'cannot load plugins from this directory'
     }
+    $standard = New-ObsFixture 'standard' $validHost $validQt
+    Remove-Item -LiteralPath (Get-FixturePath $standard.root 'portable_mode.txt')
+    $standard.sentinels.Remove('portable_mode.txt')
     Invoke-Case 'reject an arbitrary plugin directory for a standard OBS host' {
-        $standard = New-ObsFixture 'standard' $validHost $validQt
-        Remove-Item -LiteralPath (Get-FixturePath $standard.root 'portable_mode.txt')
         $misplaced = [pscustomobject]@{ root = $redirect.root; host = $standard }
-        Assert-RejectedInstall $misplaced 'misplaced-standard' 'obs-studio\plugins\livehime-obs'
+        Assert-RejectedInstall $misplaced 'misplaced-standard' 'cannot load plugins from this directory'
+    }
+    if ($FixtureIdentity) {
+        $fixtureProfile = [IO.Path]::GetDirectoryName($standard.root)
+        $plugins = Get-FixturePath $fixtureProfile 'LocalAppData/obs-studio/plugins'
+        $userBundle = [pscustomobject]@{
+            root = Get-FixturePath $plugins 'livehime-obs'
+            host = $standard; hostSnapshot = Get-TreeSnapshot $standard.root
+            pluginsPath = $null; sentinels = @{}
+        }
+        function Get-FixturePluginsPath {
+            (Get-Item -LiteralPath $fixtureEnvironment).GetValue('OBS_PLUGINS_PATH')
+        }
+        Invoke-Case 'reject a shared duplicate before configuring a per-user search path' {
+            $duplicate = Get-FixturePath $fixtureProfile 'ProgramData/obs-studio/plugins/livehime-obs/livehime-obs.dll'
+            New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($duplicate)) -Force | Out-Null
+            [IO.File]::WriteAllText($duplicate, 'SYNTHETIC duplicate')
+            Assert-RejectedInstall $userBundle 'shared-duplicate' 'another active copy' -DefaultBundle
+            Assert-True (!(Test-Path -LiteralPath $fixtureEnvironment)) 'Rejected setup created a user variable.'
+            Remove-Item -LiteralPath $duplicate
+        }
+        Invoke-Case 'select a user directory and configure OBS without DIR or an environment override' {
+            Assert-True ((Invoke-Package $userBundle 'user-default' -DefaultBundle) -eq 0) 'User default installation failed.'
+            $null = Assert-Installed $userBundle
+            Assert-True ((Get-FixturePluginsPath) -ceq $plugins) 'OBS cannot discover the installed user bundle.'
+        }
+        Invoke-Case 'reinstall in the same user directory and remove only the installer-created variable' {
+            Assert-True ((Invoke-Package $userBundle 'user-reinstall' -DefaultBundle) -eq 0) 'User reinstall failed.'
+            $ownedFiles = Assert-Installed $userBundle
+            Assert-True ((Get-FixturePluginsPath) -ceq $plugins) 'User reinstall changed the OBS search path.'
+            Assert-True ((Invoke-Package $userBundle 'user-uninstall' -Uninstall) -eq 0) 'User uninstall failed.'
+            Assert-Uninstalled $userBundle $ownedFiles
+            Assert-True ($null -eq (Get-FixturePluginsPath)) 'Uninstall left the managed variable behind.'
+        }
+        Invoke-Case 'reuse a configured path without taking ownership even when it matches the default' {
+            Set-ItemProperty -LiteralPath $fixtureEnvironment -Name OBS_PLUGINS_PATH -Value $plugins
+            Assert-True ((Invoke-Package $userBundle 'user-existing' -DefaultBundle) -eq 0) 'Install with existing path failed.'
+            $ownedFiles = Assert-Installed $userBundle
+            Assert-True ((Invoke-Package $userBundle 'user-existing-uninstall' -Uninstall) -eq 0) 'Uninstall failed.'
+            Assert-Uninstalled $userBundle $ownedFiles
+            Assert-True ((Get-FixturePluginsPath) -ceq $plugins) 'Uninstall deleted a pre-existing variable.'
+            Remove-ItemProperty -LiteralPath $fixtureEnvironment -Name OBS_PLUGINS_PATH
+        }
+        Invoke-Case 'select an existing custom path from the user environment without DIR' {
+            $custom = New-BundleFixture 'custom user path' $standard
+            $configured = $custom.pluginsPath
+            $custom.pluginsPath = $null
+            Set-ItemProperty -LiteralPath $fixtureEnvironment -Name OBS_PLUGINS_PATH -Value $configured
+            Assert-True ((Invoke-Package $custom 'user-custom' -DefaultBundle) -eq 0) 'Custom path was not selected.'
+            $ownedFiles = Assert-Installed $custom
+            Assert-True ((Invoke-Package $custom 'user-custom-uninstall' -Uninstall) -eq 0) 'Uninstall failed.'
+            Assert-Uninstalled $custom $ownedFiles
+            Assert-True ((Get-FixturePluginsPath) -ceq $configured) 'Setup modified the custom path.'
+            Remove-ItemProperty -LiteralPath $fixtureEnvironment -Name OBS_PLUGINS_PATH
+        }
+        Invoke-Case 'reject an invalid search path instead of overriding it or installing an invisible bundle' {
+            $invalid = "$plugins;$($redirect.pluginsPath)"
+            Set-ItemProperty -LiteralPath $fixtureEnvironment -Name OBS_PLUGINS_PATH -Value $invalid
+            Assert-RejectedInstall $userBundle 'invalid-user-path' 'Check OBS_PLUGINS_PATH' -DefaultBundle
+            Assert-True ((Get-FixturePluginsPath) -ceq $invalid) 'Setup overwrote a search path.'
+            Remove-ItemProperty -LiteralPath $fixtureEnvironment -Name OBS_PLUGINS_PATH
+        }
+        if ((Get-ItemPropertyValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage' ACP) -ne '65001') {
+            Invoke-Case 'allow an ASCII alternative when OBS cannot read the default profile path' {
+                $unicodeHost = New-ObsFixture '中文 用户/OBS' $validHost $validQt
+                Remove-Item -LiteralPath (Get-FixturePath $unicodeHost.root 'portable_mode.txt')
+                $unicodeHost.sentinels.Remove('portable_mode.txt')
+                $alternate = [pscustomobject]@{
+                    root = Get-FixturePath $fixtureProfile '中文 用户/LocalAppData/obs-studio/plugins/livehime-obs'
+                    host = $unicodeHost; hostSnapshot = Get-TreeSnapshot $unicodeHost.root
+                    pluginsPath = $null; sentinels = @{}
+                }
+                Assert-RejectedInstall $alternate 'unicode-user-path' 'non-ASCII' -DefaultBundle
+                $alternate.root = Get-FixturePath $fixtureProfile 'ascii/obs-studio/plugins/livehime-obs'
+                Assert-True ((Invoke-Package $alternate 'user-alternate') -eq 0) 'ASCII alternative failed.'
+                $ownedFiles = Assert-Installed $alternate
+                Assert-True ((Get-FixturePluginsPath) -ceq [IO.Path]::GetDirectoryName($alternate.root)) 'Wrong alternate search path.'
+                Assert-True ((Invoke-Package $alternate 'user-alternate-uninstall' -Uninstall) -eq 0) 'Uninstall failed.'
+                Assert-Uninstalled $alternate $ownedFiles
+                Assert-True ($null -eq (Get-FixturePluginsPath)) 'Uninstall left the alternative search path.'
+            }
+        }
+        Invoke-Case 'preserve a user change to the managed search path during upgrade and uninstall' {
+            Assert-True ((Invoke-Package $userBundle 'user-change' -DefaultBundle) -eq 0) 'User install failed.'
+            $ownedFiles = Assert-Installed $userBundle
+            Set-ItemProperty -LiteralPath $fixtureEnvironment -Name OBS_PLUGINS_PATH -Value $main.pluginsPath
+            Assert-RejectedInstall $userBundle 'user-changed-upgrade' 'cannot load plugins from this directory' -DefaultBundle
+            Assert-True ((Invoke-Package $userBundle 'user-changed-uninstall' -Uninstall) -eq 0) 'Uninstall failed.'
+            Assert-Uninstalled $userBundle $ownedFiles
+            Assert-True ((Get-FixturePluginsPath) -ceq $main.pluginsPath) 'User change was lost.'
+            Remove-ItemProperty -LiteralPath $fixtureEnvironment -Name OBS_PLUGINS_PATH
+        }
+        Invoke-Case 'keep the managed path when another plugin also uses it' {
+            Assert-True ((Invoke-Package $userBundle 'user-sibling' -DefaultBundle) -eq 0) 'User install failed.'
+            $ownedFiles = Assert-Installed $userBundle
+            New-Item -ItemType Directory -Path (Get-FixturePath $plugins 'unrelated-plugin') | Out-Null
+            Assert-True ((Invoke-Package $userBundle 'user-sibling-uninstall' -Uninstall) -eq 0) 'Uninstall failed.'
+            Assert-Uninstalled $userBundle $ownedFiles
+            Assert-True ((Get-FixturePluginsPath) -ceq $plugins) 'Uninstall disabled another plugin.'
+            Remove-ItemProperty -LiteralPath $fixtureEnvironment -Name OBS_PLUGINS_PATH
+            Remove-Item -LiteralPath $fixtureEnvironment
+        }
     }
     $portable = New-BundleFixture 'portable-default' (New-ObsFixture 'portable-default' $validHost $validQt) -Portable
     Invoke-Case 'select the portable plugin path automatically without DIR or an environment override' {

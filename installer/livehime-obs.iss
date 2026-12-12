@@ -12,10 +12,12 @@
   #define ProductAppId "{{7F302FCE-7BA4-4ABE-92CF-62D0937D87AD}"
   #define UninstallGuid "{7F302FCE-7BA4-4ABE-92CF-62D0937D87AD}"
   #define ArtifactSuffix "-fixture"
+  #define UserEnvironment "Software\LivehimeObsInstallerFixture"
 #else
   #define ProductAppId "{{D39A69EF-8533-4CB2-8A13-770CBCA96340}"
   #define UninstallGuid "{D39A69EF-8533-4CB2-8A13-770CBCA96340}"
   #define ArtifactSuffix ""
+  #define UserEnvironment "Environment"
 #endif
 
 [Setup]
@@ -42,8 +44,8 @@ DirExistsWarning=no
 AllowRootDirectory=no
 AllowUNCPath=no
 PrivilegesRequired=admin
-; Explicit /CURRENTUSER plus a non-shared /DIR supports isolated fixture tests.
 PrivilegesRequiredOverridesAllowed=dialog
+ChangesEnvironment=not IsAdminInstallMode
 UsePreviousAppDir=yes
 UsePreviousPrivileges=yes
 ArchitecturesAllowed=x64compatible
@@ -78,8 +80,14 @@ chinesesimp.SelectObsDetails=选择包含 bin\64bit\obs64.exe 的目录。升级
 english.SelectObsDetails=Choose the directory containing bin\64bit\obs64.exe. Upgrades keep the existing plugin location.
 chinesesimp.SelectBundle=选择插件目录（通常保留默认位置）
 english.SelectBundle=Select the plugin bundle directory (normally keep the default)
-chinesesimp.SelectBundleDetails=已根据上一步的 OBS 目录填写插件位置。标准版使用 ProgramData 下的共享目录，便携版使用所选 OBS 下的 plugins\livehime-obs。
-english.SelectBundleDetails=Setup filled in the plugin location for the selected OBS. Standard installations use ProgramData. Portable installations use plugins\livehime-obs under the selected OBS directory.
+chinesesimp.SelectBundleDetails=标准版为所有用户安装到 ProgramData。便携版使用所选 OBS 目录下的 plugins\livehime-obs。
+english.SelectBundleDetails=All-user installations use ProgramData. Portable OBS uses plugins\livehime-obs under the selected OBS directory.
+chinesesimp.UserBundleDetails=仅为当前用户安装。安装器会沿用 OBS_PLUGINS_PATH，未设置时会将此用户变量指向本地插件目录。
+english.UserBundleDetails=Setup uses the existing OBS_PLUGINS_PATH or sets this user variable to the local plugins directory for your account.
+chinesesimp.InvalidPluginsPath=请检查 OBS_PLUGINS_PATH。它应指向一个可写的本地插件目录。安装器不会覆盖现有设置。
+english.InvalidPluginsPath=Check OBS_PLUGINS_PATH. It must point to a single writable local plugins directory. Setup will not overwrite an existing setting.
+chinesesimp.UserPathEncoding=OBS 33 在当前系统上无法通过环境变量读取此路径中的非 ASCII 字符。请选择仅含英文、数字或英文符号的个人目录，保留末尾的 \obs-studio\plugins\livehime-obs。若已设置 OBS_PLUGINS_PATH，请先修改该变量并重新运行安装器。
+english.UserPathEncoding=OBS 33 cannot read non-ASCII characters in this environment path on this system. Choose a private ASCII-only path ending in \obs-studio\plugins\livehime-obs. If OBS_PLUGINS_PATH is already set, update it first and restart Setup.
 chinesesimp.MissingObs=未找到 OBS：%1。请在 OBS 目录页选择含 bin\64bit\obs64.exe 的安装目录。
 english.MissingObs=OBS was not found at %1. On the OBS directory page, select the installation containing bin\64bit\obs64.exe.
 chinesesimp.WrongObs=请选择 64 位 OBS Studio 33 或更高版本的安装目录。
@@ -90,8 +98,8 @@ chinesesimp.WrongBundleName=插件目录的最后一级必须为 livehime-obs；
 english.WrongBundleName=The plugin bundle folder must be named livehime-obs. Do not select the OBS installation root.
 chinesesimp.WrongBundleLocation=所选 OBS 无法从此目录加载插件。请使用 %1。如需安装到其他 OBS，请返回上一步，选择包含 bin\64bit\obs64.exe 的目录。
 english.WrongBundleLocation=The selected OBS cannot load plugins from this directory. Use %1. For a different OBS installation, go back and select its directory containing bin\64bit\obs64.exe.
-chinesesimp.AdminDirectory=此共享或受保护目录需要管理员安装：%1。请取消安装，正常重新运行安装器并允许管理员权限；不要使用 /CURRENTUSER 参数。
-english.AdminDirectory=Administrative installation is required for this shared or protected directory: %1. Cancel and run Setup normally with administrator permission; do not use /CURRENTUSER.
+chinesesimp.AdminDirectory=此共享或受保护目录需要管理员安装：%1。请选择当前用户的插件目录，或重新运行安装器并选择“为所有用户安装”。
+english.AdminDirectory=Administrative installation is required for this shared or protected directory: %1. Choose a user plugin directory or restart Setup and install for all users.
 chinesesimp.NoWriteAccess=无法写入插件目录的已有父目录：%1。请检查目录权限或使用标准共享位置，再重试。安装器不会更改目录权限。
 english.NoWriteAccess=Setup cannot write to the existing parent of the plugin directory: %1. Check its permissions or use the standard shared location, then retry. Setup does not change directory permissions.
 chinesesimp.ProbeCleanupFailed=无法清理权限检查临时文件：%1。安装尚未开始，请检查目录权限后重试。
@@ -108,8 +116,8 @@ chinesesimp.HostChanged=此插件记录的 OBS 目录为 %1。升级时请保留
 english.HostChanged=This installation is associated with OBS at %1. Keep that OBS directory when upgrading, or uninstall before changing it.
 chinesesimp.CurrentUserInstallExists=此插件已按“当前用户”模式安装。请使用原安装范围升级（命令行可用 /CURRENTUSER）；仅在更改安装范围时才需先使用原卸载程序卸载。
 english.CurrentUserInstallExists=A current-user installation is registered. Upgrade in its existing mode (use /CURRENTUSER on the command line). Uninstall first only when changing the installation mode.
-chinesesimp.AllUsersInstallExists=已存在共享安装。请正常运行安装器，不要使用 /CURRENTUSER；若要迁移，请先使用原卸载程序卸载。
-english.AllUsersInstallExists=A shared installation already exists. Run Setup normally without /CURRENTUSER. To move it, first use the original installation's uninstaller.
+chinesesimp.AllUsersInstallExists=此插件已为所有用户安装。要改为“仅为我安装”，请先卸载原插件，再重新运行安装器。直接升级请沿用原安装范围。
+english.AllUsersInstallExists=This plugin is installed for all users. To switch to a current-user installation, uninstall the existing copy first. To upgrade, keep the existing installation mode.
 chinesesimp.InstallModesConflict=检测到两种模式的安装记录。请分别使用原卸载程序处理，再重新运行共享安装器。
 english.InstallModesConflict=Installation records exist in both modes. Remove them with their original uninstallers before running the shared installer again.
 chinesesimp.DuplicatePlugin=发现旧版或另一份活动的同名插件：%1。请先卸载旧版或移走该副本，再重试。安装器不会删除该副本。
@@ -129,6 +137,11 @@ Source: "{#PayloadRoot}\data\obs-plugins\livehime-obs\install-manifest.json"; De
 Filename: "{code:SelectedDataRoot}\install-state.ini"; Section: "Install"; Key: "ObsRoot"; String: "{code:SelectedObsRoot}"
 Filename: "{code:SelectedDataRoot}\install-state.ini"; Section: "Install"; Key: "SharedBundle"; String: "{code:SelectedSharedBundle}"
 Filename: "{code:SelectedDataRoot}\install-state.ini"; Section: "Install"; Key: "Layout"; String: "{code:SelectedLayoutName}"
+Filename: "{code:SelectedDataRoot}\install-state.ini"; Section: "Install"; Key: "ManagedPluginsPath"; String: "{code:SelectedManagedPluginsPath}"
+
+[Registry]
+; Only the uninstaller can tell whether this path is still ours to remove.
+Root: HKCU; Subkey: "{#UserEnvironment}"; ValueType: string; ValueName: "OBS_PLUGINS_PATH"; ValueData: "{code:SelectedManagedPluginsPath}"; Flags: createvalueifdoesntexist; Check: not IsAdminInstallMode and CreatePluginsPath
 
 [UninstallDelete]
 ; This exact file is generated and owned by Setup. No directory deletes.
@@ -139,10 +152,18 @@ const
   PluginUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#UninstallGuid}_is1';
   ModernInstallLayout = 'modern-bundle-v1';
   LegacyInstallLayout = 'legacy-root-v1';
+  PluginsVariable = 'OBS_PLUGINS_PATH';
+  UserEnvironmentKey = '{#UserEnvironment}';
+#ifdef FixtureIdentity
+  MachineEnvironmentKey = 'Software\LivehimeObsInstallerFixture';
+#else
+  MachineEnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+#endif
 
 var
   ObsDirectoryPage: TInputDirWizardPage;
   InstallationLayout, RegisteredRoot, RegisteredHost: String;
+  ManagedPluginsPath: String;
   AdoptingLegacyZip: Boolean;
 
 function GetBinaryTypeW(FileName: String; var BinaryType: Cardinal): Boolean;
@@ -156,6 +177,10 @@ function WriteFile(Handle: NativeInt; Buffer: String; BytesToWrite: Cardinal;
   external 'WriteFile@kernel32.dll stdcall';
 function CloseHandle(Handle: NativeInt): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function ExpandEnvironmentStringsW(Source, Dest: String; Size: Cardinal): Cardinal;
+  external 'ExpandEnvironmentStringsW@kernel32.dll stdcall';
+function GetACP(): Cardinal;
+  external 'GetACP@kernel32.dll stdcall';
 
 function NormalizedPath(const Value: String): String;
 begin
@@ -414,16 +439,77 @@ begin
     FileExists(Prefix + 'portable_mode.txt') or FileExists(Prefix + 'obs_portable_mode.txt');
 end;
 
+{ OBS always scans its standard or portable directory in addition to OBS_PLUGINS_PATH. }
 function ActiveBundleRoot(const ObsRoot: String): String;
 begin
   if IsPortableRoot(ObsRoot) then Result := AddBackslash(ObsRoot) + 'plugins\livehime-obs'
+#ifdef FixtureIdentity
+  else Result := ExtractFilePath(ObsRoot) + 'ProgramData\obs-studio\plugins\livehime-obs';
+#else
   else Result := ExpandConstant('{commonappdata}\obs-studio\plugins\livehime-obs');
+#endif
+end;
+
+function LocalPluginsPath(const ObsRoot: String): String;
+begin
+#ifdef FixtureIdentity
+  Result := ExtractFilePath(ObsRoot) + 'LocalAppData\obs-studio\plugins';
+#else
+  Result := ExpandConstant('{localappdata}\obs-studio\plugins');
+#endif
+end;
+
+function ConfiguredPluginsPath(): String;
+var
+  Raw: String;
+  Size: Cardinal;
+begin
+  { A launcher may still have the old environment after an install or a settings change. }
+  if not RegQueryStringValue(HKCU, UserEnvironmentKey, PluginsVariable, Raw) then begin
+    Result := GetEnv(PluginsVariable);
+    if (Result <> '') or not RegQueryStringValue(HKLM64, MachineEnvironmentKey, PluginsVariable, Raw) then Exit;
+  end;
+  SetLength(Result, 32767);
+  Size := ExpandEnvironmentStringsW(Raw, Result, Length(Result));
+  if (Size = 0) or (Size > 32767) then Result := '' else SetLength(Result, Size - 1);
+end;
+
+function UserPluginsPathValid(const Path: String): Boolean;
+begin
+  if Path = '' then
+    Result := not RegValueExists(HKCU, UserEnvironmentKey, PluginsVariable) and
+      not RegValueExists(HKLM64, MachineEnvironmentKey, PluginsVariable)
+  else Result := (Copy(PathNormalizeSlashes(Path), 2, 2) = ':\') and
+    not PathHasInvalidCharacters(Path, True) and (Pos(';', Path) = 0);
+end;
+
+function ObsCanReadEnvironmentPath(const Path: String): Boolean;
+var
+  I: Integer;
+begin
+  { OBS 33 reads getenv() bytes as UTF-8 even on Windows with a legacy code page. }
+  Result := True;
+  if GetACP() = 65001 then Exit;
+  for I := 1 to Length(Path) do
+    if Ord(Path[I]) > 127 then begin Result := False; Exit; end;
+end;
+
+function SuggestedBundleRoot(const ObsRoot: String): String;
+var
+  UserPath: String;
+begin
+  if IsAdminInstallMode or IsPortableRoot(ObsRoot) then Result := ActiveBundleRoot(ObsRoot)
+  else begin
+    UserPath := ConfiguredPluginsPath();
+    if (UserPath = '') or not UserPluginsPathValid(UserPath) then UserPath := LocalPluginsPath(ObsRoot);
+    Result := AddBackslash(UserPath) + 'livehime-obs';
+  end;
 end;
 
 function DefaultInstallDirectory(Param: String): String;
 begin
   Result := RegisteredInstallRoot();
-  if Result = '' then Result := ActiveBundleRoot(DefaultObsRoot());
+  if Result = '' then Result := SuggestedBundleRoot(DefaultObsRoot());
 end;
 
 function OtherBundleError(const CandidateRoot, BundleRoot: String): String;
@@ -457,8 +543,9 @@ begin
   end;
   Result := OtherBundleError(ActiveBundleRoot(ObsRoot), BundleRoot);
   if Result <> '' then Exit;
-  UserPath := GetEnv('OBS_PLUGINS_PATH');
-  if UserPath <> '' then Result := OtherBundleError(AddBackslash(UserPath) + 'livehime-obs', BundleRoot);
+  UserPath := ConfiguredPluginsPath();
+  if (UserPath <> '') and UserPluginsPathValid(UserPath) then
+    Result := OtherBundleError(AddBackslash(UserPath) + 'livehime-obs', BundleRoot);
   if Result <> '' then Exit;
   UserPath := GetEnv('OBS_LEGACY_PLUGINS_PATH');
   if (UserPath <> '') and (GetEnv('OBS_LEGACY_PLUGINS_DATA_PATH') <> '') then begin
@@ -485,12 +572,26 @@ begin
     Result := FmtMessage(CustomMessage('AdminDirectory'), [BundleRoot]);
     Exit;
   end;
-  { Registered upgrades and ZIP updates are already pinned to their original paths. }
-  if RegisteredRoot <> '' then Exit;
-  Expected := ActiveBundleRoot(ObsRoot);
+  { Older installs and ZIP updates keep their original layout. A managed user
+    bundle must still be discoverable if the user changed the search path. }
+  if (RegisteredRoot <> '') and (GetPreviousData('ManagedPluginsPath', '') = '') then Exit;
+  UserPath := ConfiguredPluginsPath();
+  if not IsAdminInstallMode and not IsPortableRoot(ObsRoot) then begin
+    if not UserPluginsPathValid(UserPath) then begin
+      Result := CustomMessage('InvalidPluginsPath');
+      Exit;
+    end;
+    if not ObsCanReadEnvironmentPath(BundleRoot) then begin
+      Result := CustomMessage('UserPathEncoding');
+      Exit;
+    end;
+    { Allow a private alternative only when the default profile cannot be searched. }
+    if (UserPath = '') and not ObsCanReadEnvironmentPath(LocalPluginsPath(ObsRoot)) and
+      PathEndsWith(BundleRoot, '\obs-studio\plugins\livehime-obs', True) then Exit;
+  end;
+  Expected := SuggestedBundleRoot(ObsRoot);
   if NormalizedPath(BundleRoot) = NormalizedPath(Expected) then Exit;
-  UserPath := GetEnv('OBS_PLUGINS_PATH');
-  if (UserPath <> '') and
+  if (UserPath <> '') and UserPluginsPathValid(UserPath) and
     (NormalizedPath(BundleRoot) = NormalizedPath(AddBackslash(UserPath) + 'livehime-obs')) then Exit;
   Result := FmtMessage(CustomMessage('WrongBundleLocation'), [Expected]);
 end;
@@ -602,8 +703,13 @@ begin
   Error := '';
   if CurPageID = ObsDirectoryPage.ID then begin
     Error := HostCompatibilityError(SelectedObsRoot(''));
-    if (Error = '') and (RegisteredRoot = '') and (ExpandConstant('{param:DIR|}') = '') then
-      WizardForm.DirEdit.Text := ActiveBundleRoot(SelectedObsRoot(''));
+    if (Error = '') and (RegisteredRoot = '') then begin
+      if not IsAdminInstallMode and not IsPortableRoot(SelectedObsRoot('')) then
+        WizardForm.SelectDirBrowseLabel.Caption := CustomMessage('UserBundleDetails')
+      else WizardForm.SelectDirBrowseLabel.Caption := CustomMessage('SelectBundleDetails');
+      if ExpandConstant('{param:DIR|}') = '' then
+        WizardForm.DirEdit.Text := SuggestedBundleRoot(SelectedObsRoot(''));
+    end;
   end else if CurPageID = wpSelectDir then Error := TargetError(SelectedObsRoot(''), WizardDirValue);
   Result := Error = '';
   if not Result then begin
@@ -613,10 +719,29 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  LocalPath: String;
 begin
   NeedsRestart := False;
+  ManagedPluginsPath := '';
   Result := TargetError(SelectedObsRoot(''), ExpandConstant('{app}'));
   if Result = '' then Result := RunningHostError(SelectedObsRoot(''), ExpandConstant('{app}'), False);
+  if (Result <> '') or IsAdminInstallMode or not IsModernLayout() or IsPortableRoot(SelectedObsRoot('')) then Exit;
+  LocalPath := ExtractFileDir(ExpandConstant('{app}'));
+  if ((RegisteredRoot = '') and (ConfiguredPluginsPath() = '')) or
+    (GetPreviousData('ManagedPluginsPath', '') = LocalPath) then
+    ManagedPluginsPath := LocalPath;
+end;
+
+function SelectedManagedPluginsPath(Param: String): String;
+begin
+  Result := ManagedPluginsPath;
+end;
+
+function CreatePluginsPath(): Boolean;
+begin
+  Result := (ManagedPluginsPath <> '') and not RegValueExists(HKCU, UserEnvironmentKey, PluginsVariable) and
+    not RegValueExists(HKLM64, MachineEnvironmentKey, PluginsVariable);
 end;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
@@ -626,6 +751,38 @@ begin
   if IsModernLayout() then SetPreviousData(PreviousDataKey, 'BundleRoot', ExpandConstant('{app}'))
   else SetPreviousData(PreviousDataKey, 'BundleRoot', '');
   SetPreviousData(PreviousDataKey, 'ObsRoot', SelectedObsRoot(''));
+  SetPreviousData(PreviousDataKey, 'ManagedPluginsPath', ManagedPluginsPath);
+end;
+
+function HasOtherPluginDirectories(const Path: String): Boolean;
+var
+  Entry: TFindRec;
+begin
+  Result := True;
+  if not FindFirst(AddBackslash(Path) + '*', Entry) then Exit;
+  try
+    repeat
+      if (Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0) and
+        (Entry.Name <> '.') and (Entry.Name <> '..') and not SameText(Entry.Name, 'livehime-obs') then Exit;
+    until not FindNext(Entry);
+    Result := False;
+  finally
+    FindClose(Entry);
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  StatePath, LocalPath, CurrentPath: String;
+begin
+  if (CurUninstallStep <> usUninstall) or IsAdminInstallMode or not IsModernLayout() then Exit;
+  StatePath := ExpandConstant('{app}\data\install-state.ini');
+  LocalPath := ExtractFileDir(ExpandConstant('{app}'));
+  if (GetIniString('Install', 'ManagedPluginsPath', '', StatePath) = LocalPath) and
+    RegQueryStringValue(HKCU, UserEnvironmentKey, PluginsVariable, CurrentPath) and
+    (CurrentPath = LocalPath) and not HasOtherPluginDirectories(LocalPath) then
+    if not RegDeleteValue(HKCU, UserEnvironmentKey, PluginsVariable) then
+      Log('Could not remove the installer-created OBS_PLUGINS_PATH.');
 end;
 
 function InitializeUninstall(): Boolean;

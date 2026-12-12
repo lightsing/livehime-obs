@@ -25,7 +25,7 @@
       </nav>
       <div class="nav-actions">
         <a class="btn btn-ghost" href="https://github.com/lightsing/livehime-obs" target="_blank" rel="noopener">GitHub</a>
-        <a class="btn btn-primary" href="https://github.com/lightsing/livehime-obs/releases/tag/v0.4.6" target="_blank" rel="noopener">v0.4.6 发布页</a>
+        <a class="btn btn-primary" href="https://github.com/lightsing/livehime-obs/releases/tag/v0.4.12" target="_blank" rel="noopener">v0.4.12 发布页</a>
         <button class="nav-toggle" id="navToggle" type="button" aria-label="展开导航">菜单</button>
       </div>
     </div>
@@ -94,9 +94,10 @@
           <div class="info-panel">
             <h3>安装器布局与升级策略</h3>
             <ul>
-              <li><strong>现代独立目录（默认）</strong>：<code>C:\ProgramData\obs-studio\plugins\livehime-obs</code>（根部 DLL、<code>data/</code> 资源、<code>installer/</code> 卸载器）。</li>
+              <li><strong>为所有用户安装</strong>时使用 <code>C:\ProgramData\obs-studio\plugins\livehime-obs</code>（根部 DLL、<code>data/</code> 资源、<code>installer/</code> 卸载器）。</li>
+              <li><strong>仅为我安装</strong>时，标准版 OBS 使用 <code>OBS_PLUGINS_PATH</code> 下的 <code>livehime-obs</code>。若未配置，安装器会为当前用户设置这个变量，默认指向 <code>%LOCALAPPDATA%\obs-studio\plugins</code>。</li>
               <li><strong>兼容旧根目录布局</strong>：支持继续识别并原位升级早期 0.2 <code>obs-plugins\64bit</code> 布局，保留原安装范围与同一份卸载日志。</li>
-              <li>安装器支持 64 位 OBS Studio 33 及以上版本，检查 OBS 安装目录和进程占用。OBS 自带的 Qt 6 运行库可随 OBS 更新。</li>
+              <li>安装器检查 <code>bin\64bit\obs64.exe</code>、OBS 版本、Qt 运行库和进程占用。检测到便携模式标记时默认使用所选 OBS 下的 <code>plugins\livehime-obs</code>，不修改环境变量。</li>
               <li>卸载仅清除已登记载荷，保留 OBS 场景、配置、其他插件与用户登录缓存；安装包未做 Authenticode 签名，旁附 <code>.sha256</code> 与 <code>.json</code>。</li>
             </ul>
           </div>
@@ -180,7 +181,7 @@ Set-Location livehime-obs
               </div>
               <pre id="techTestSnippet">.\scripts\build.ps1 -DependenciesRoot D:\path\to\deps -SkipBootstrap
 ctest --test-dir build -C RelWithDebInfo --output-on-failure
-.\scripts\test-installer.ps1 -InstallerPath dist\livehime-obs-0.4.6-windows-x64-setup.exe</pre>
+.\scripts\test-installer.ps1 -InstallerPath dist\livehime-obs-0.4.12-windows-x64-setup.exe</pre>
             </div>
           </div>
         </div>
@@ -192,11 +193,11 @@ ctest --test-dir build -C RelWithDebInfo --output-on-failure
         <div class="section-header">
           <span class="section-tag">Verification</span>
           <h2>自动化验证覆盖范围</h2>
-          <p>GitHub Actions（<code>.github/workflows/windows.yml</code>）在每次推送与发布 Tag 时执行完整构建、16 项 CTest 测试、DLL 加载核验与安装器矩阵测试。</p>
+          <p>GitHub Actions（<code>.github/workflows/windows.yml</code>）发布前执行完整构建、CTest 测试、DLL 加载核验与安装器测试。每个版本的验证报告列出了测试项目和结果。</p>
         </div>
         <div class="notice-box">
           <div class="info-panel">
-            <h3>离线 CTest 套件（16 项）</h3>
+            <h3>离线 CTest 套件</h3>
             <ul>
               <li><code>protocol-vectors</code>：转义排序签名向量、<code>client_traceid</code>、Cookie 范围与 RTMP 选择。</li>
               <li><code>session-store-roundtrip</code>：当前用户 DPAPI 加解密、损坏缓存拒绝与设备标识持久性。</li>
