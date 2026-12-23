@@ -904,11 +904,15 @@ static void checkInlineGift(LiveController &controller) {
     const auto previewDir = qEnvironmentVariable("LIVEHIME_UI_SCREENSHOTS");
     const QJsonObject entry{{"msg_type", 1}, {"uid", 42}, {"uname", name}, {"fans_medal", gift.value("medal_info")},
                             {"tail_text", QStringLiteral("粉丝团")}};
-    auto follow = entry;
-    follow.insert("msg_type", 2);
-    follow.insert("uname", QStringLiteral("小岛电台"));
+    const auto interaction = [](int type, const QString &name, QJsonObject data = {}) {
+        data.insert("msg_type", type);
+        data.insert("uname", name);
+        return QJsonObject{{"cmd", "INTERACT_WORD"}, {"data", data}};
+    };
     service.events({QJsonObject{{"cmd", "INTERACT_WORD"}, {"data", entry}},
-                    QJsonObject{{"cmd", "INTERACT_WORD"}, {"data", follow}}});
+                    interaction(2, QStringLiteral("小岛电台"), entry),
+                    interaction(4, QStringLiteral("夏夜")),
+                    interaction(5, QStringLiteral("山茶"))});
     settle();
     auto *entries = dock->findChild<QListView *>("antiHistory");
     const auto arrival = entries->model()->index(0, 0);
@@ -923,6 +927,15 @@ static void checkInlineGift(LiveController &controller) {
           followed.data().toString().mid(followSpans[2].start, followSpans[2].length) == QStringLiteral("关注了主播") &&
           followSpans[3].kind == ChatSpan::EntryLabel,
           "only the follow action receives emphasis between the nickname and trailing label");
+    const auto checkFollow = [&](int row, const QString &nickname, const QString &action) {
+        const auto index = entries->model()->index(row, 0);
+        const auto spans = index.data(DisplayListModel::ChatSpansRole).value<QList<ChatSpan>>();
+        check(index.data().toString() == nickname + ' ' + action && spans.size() == 2 &&
+              spans[1].kind == ChatSpan::FollowAction && spans[1].start == nickname.size() + 1 &&
+              spans[1].length == action.size(), "special and mutual follows show their specific action in emphasis");
+    };
+    checkFollow(2, QStringLiteral("夏夜"), QStringLiteral("特别关注了主播"));
+    checkFollow(3, QStringLiteral("山茶"), QStringLiteral("和主播互粉了"));
     if (!previewDir.isEmpty()) {
         const QPixmap sample(qEnvironmentVariable("LIVEHIME_UI_GIFT_IMAGE"));
         if (!sample.isNull()) cache.storePreview(url, DisplayAssetCache::Usage::Emote, sample);
@@ -932,6 +945,10 @@ static void checkInlineGift(LiveController &controller) {
         view->viewport()->grab(QRect(0, 0, view->viewport()->width(), last.bottom() + 6)).save(previewDir + "/inline-gift.png");
         dock->grab().save(previewDir + "/interaction-and-entries.png");
     }
+    service.events({interaction(99, QStringLiteral("观众"))});
+    settle();
+    check(entries->model()->index(4, 0).data().toString() == QStringLiteral("观众 互动"),
+          "unknown interactions are not mistaken for follows");
     gift.insert("is_mystery", true);
     gift.insert("tid", "anonymous");
     gift.insert("num", 3);

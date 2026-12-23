@@ -239,7 +239,7 @@ static ChatLine chatHeader(const QJsonObject &user, qint64 glory, QString medal,
     line.add(ChatSpan::Nickname, privateDisplayName(user));
     return line;
 }
-enum class Activity { Entry, Follow, Share, Like, Other };
+enum class Activity { Entry, Follow, SpecialFollow, MutualFollow, Share, Like, Other };
 static ChatLine activityLine(const QJsonObject &user, Activity action, bool showMedal, const QString &time = {}) {
     const auto medal = showMedal ? user.value("fans_medal").toObject() : QJsonObject{};
     auto line = chatHeader(user, 0, medal.value("medal_name").toString(), positiveId(medal.value("medal_level")),
@@ -253,6 +253,8 @@ static ChatLine activityLine(const QJsonObject &user, Activity action, bool show
     switch (action) {
     case Activity::Entry: line.text += QStringLiteral("进入直播间"); break;
     case Activity::Follow: line.add(ChatSpan::FollowAction, QStringLiteral("关注了主播")); break;
+    case Activity::SpecialFollow: line.add(ChatSpan::FollowAction, QStringLiteral("特别关注了主播")); break;
+    case Activity::MutualFollow: line.add(ChatSpan::FollowAction, QStringLiteral("和主播互粉了")); break;
     case Activity::Share: line.text += QStringLiteral("分享"); break;
     case Activity::Like: line.text += QStringLiteral("点赞"); break;
     case Activity::Other: line.text += QStringLiteral("互动"); break;
@@ -1811,6 +1813,8 @@ struct FloatingWindows::Impl {
                     case 1: kind = Activity::Entry; break;
                     case 2: kind = Activity::Follow; break;
                     case 3: kind = Activity::Share; break;
+                    case 4: kind = Activity::SpecialFollow; break;
+                    case 5: kind = Activity::MutualFollow; break;
                     }
                 }
                 auto line = activityLine(data, kind, showMedal->isChecked());

@@ -247,6 +247,15 @@ int main(int argc, char **argv) {
           "hidden room collects both entry formats, keeps other interactions live and drops wrong-room or malformed events");
     check(service.entryHistory().first().medal == modernMedal && service.entryHistory().first().tailText == "badge" &&
           service.entryHistory().first().nameColor == "#fbc165", "entry history retains the same medal, name color and trailing label as the live entry");
+    transport->events({legacy(4, 456, "special"), legacy(5, 456, "mutual"),
+                       v2("EgR0ZXN0KAQwyAM="), v2("EgR0ZXN0KAUwyAM=")});
+    check(delivered.size() == 4 && service.entryHistory().size() == 2,
+          "special and mutual follows reach the live feed without adding room entries");
+    for (int i = 0; i < delivered.size(); ++i) {
+        const auto event = delivered.at(i).toObject();
+        check(event.value("cmd") == "INTERACT_WORD" && event.value("data").toObject().value("msg_type") == 4 + i % 2,
+              "both wire formats preserve special and mutual follow types");
+    }
     transport->events({v2("EgZsZWdhY3koATDIAziA4s+qBqgBAbIBDRILCglzeW50aGV0aWM="),
         v2("EgZsZWdhY3koATDIAziA4s+qBrIBDxINCglzeW50aGV0aWMgAQ=="),
         v2("EgZsZWdhY3koATDIAziA4s+qBrIBERILCglzeW50aGV0aWNKAigB")});

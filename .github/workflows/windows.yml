@@ -320,6 +320,10 @@ jobs:
             if ($records.Count -ne 1 -or $actual -cne $records[0].sha256) { throw "Asset verification failed: $name" }
           }
           @(
+            if ($env:RELEASE_VERSION -in @('0.4.13', '0.4.14-beta.1')) {
+              '- 直播互动面板现在会区分互粉和特别关注，分别显示「和主播互粉了」和「特别关注了主播」。两种提示都和普通关注一样使用橙色粗体。'
+              ''
+            }
             if ($env:RELEASE_VERSION -in @('0.4.12', '0.4.13-beta.1')) {
               '- 修复标准版 OBS 选择「仅为我安装」后仍要求管理员权限的问题。安装器会沿用 OBS_PLUGINS_PATH，未设置时才在当前用户下配置插件目录。'
               '- 如果 OBS 无法识别插件路径中的中文等字符，安装器会提示改选兼容路径。使用启动器的用户请重启启动器，让新路径生效。'
