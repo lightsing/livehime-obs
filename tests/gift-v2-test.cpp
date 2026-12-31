@@ -89,6 +89,46 @@ int main(int argc, char **argv) {
               .value("wealth_info").toObject().value("level").toInteger() == 28 &&
           hiddenGlory.size() == 1 && !hiddenGlory.first().toObject().value("data").toObject().contains("wealth_info"),
           "gift glory level is available only on an identifiable sender");
+    const auto checkGiftBase = [&](const QByteArray &flags, bool masked) {
+        const auto base = bytes(1, "private-name") + bytes(2, "private-face") + flags;
+        const auto sender = number(1, 42) + bytes(2, base);
+        const auto badges = wealth + number(5, 3) + bytes(8, bytes(6, "private-medal"));
+        const auto batch = decodeGiftV2(event(valid + badges + number(1, 42) + bytes(2, "private-root") +
+                                              bytes(3, "private-root-face") + bytes(15, sender)));
+        check(batch.size() == 1, "gift with sender base accepted");
+        const auto row = batch.first().toObject().value("data").toObject();
+        check(row.value("is_mystery").toBool() == masked, "numeric color is distinct from a mystery flag");
+        if (masked) {
+            check(row.value("uid").toInteger() == 0 && row.value("face").toString().isEmpty() &&
+                      !row.contains("wealth_info") && !row.contains("guard_level") && !row.contains("medal_info") &&
+                      row.value("sender_uinfo").toObject().value("uid").toInteger() == 0 &&
+                      !QJsonDocument(batch).toJson().contains("private-"),
+                  "anonymous gift identity stripped from nested and fallback fields");
+        } else {
+            check(row.value("uid").toInteger() == 42 && row.value("uname").toString() == "private-name" &&
+                      row.value("guard_level").toInteger() == 3 && row.contains("medal_info") && row.contains("wealth_info"),
+                  "public sender retained for a colored nickname");
+        }
+    };
+    for (int flag : {3, 4}) {
+        const int color = 7 - flag;
+        checkGiftBase(number(flag, 1), true);
+        checkGiftBase(number(color, 0) + number(flag, 1), true);
+        checkGiftBase(number(flag, 1) + number(color, 0x336699), true);
+        checkGiftBase(number(color, 0x336699) + number(flag, 1), true);
+        checkGiftBase(number(color, 0x336699) + number(flag, 0), false);
+        checkGiftBase(number(color, 0x336699), false);
+        checkGiftBase(number(color, 0xffffff), false);
+        checkGiftBase(number(color, 1) + number(flag, 0), true);
+        checkGiftBase(number(color, 0x1000000), true);
+        const auto duplicate = bytes(15, bytes(2, number(flag, 1) + number(flag, 0)));
+        check(decodeGiftV2Payload(valid + duplicate).isEmpty(), "duplicate privacy field rejected");
+        check(decodeGiftV2Payload(valid + bytes(15, bytes(2, bytes(flag, "bad")))).isEmpty(),
+              "wrong wire type in either privacy slot rejected");
+    }
+    checkGiftBase(number(3, 42) + number(4, 84), true);
+    checkGiftBase(number(3, 0x336699) + bytes(8, "#336699"), false);
+    checkGiftBase(number(4, 1) + bytes(8, "#336699"), true);
     const auto existingAnonRow = decodeGiftV2(event(valid + bytes(15, user + anon)));
     const auto updatedAnonRow =
         decodeGiftV2(event(updatedGift + bytes(15, user + bytes(3, senderMedal) + anon)));

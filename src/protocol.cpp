@@ -494,13 +494,17 @@ Result<RoomInfo> mergePreLive(RoomInfo room, const QJsonObject &data)
     room.coverStatus = static_cast<int>(integer(cover.value(QStringLiteral("auditStatus")), -99));
     const auto audit = data.value(QStringLiteral("audit_info")).toObject();
     room.titleStatus = static_cast<int>(integer(audit.value(QStringLiteral("audit_title_status")), -99));
-    const auto intercept = data.value(QStringLiteral("cover_title_start_live_intercept")).toObject();
-    if (truth(intercept.value(QStringLiteral("need_intercept")))) {
+    const auto addBlock = [&room](const QJsonObject &intercept, const QString &fallback) {
+        if (!truth(intercept.value(QStringLiteral("need_intercept")))) return;
         room.canLive = false;
-        const auto message = displayText(intercept.value(QStringLiteral("intercept_toast")),
-                                         QStringLiteral("标题或封面状态不允许开播，请在哔哩哔哩处理。"));
+        const auto message = displayText(intercept.value(QStringLiteral("intercept_toast")), fallback);
         room.blockMessage = room.blockMessage.isEmpty() ? message : room.blockMessage + QStringLiteral("；") + message;
-    }
+    };
+    addBlock(data.value(QStringLiteral("cover_title_start_live_intercept")).toObject(),
+             QStringLiteral("标题或封面状态不允许开播，请在哔哩哔哩处理。"));
+    const auto multi = data.value(QStringLiteral("multi_cover_start_live_intercept")).toObject();
+    addBlock(multi, displayText(multi.value(QStringLiteral("intercept_title")),
+                                QStringLiteral("请先在哔哩哔哩处理多封面要求，再尝试开播。")));
     return room;
 }
 Result<RoomInfo> preLiveFailure(RoomInfo room, const ApiError &error)

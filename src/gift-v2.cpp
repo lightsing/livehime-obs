@@ -80,7 +80,8 @@ Field field(Schema schema, quint32 id) {
             return {"name"};
         if (id == 2)
             return {"face"};
-        if (id == 3)
+        // The mystery flag and numeric name color swapped slots in user_dagw.Base.
+        if (id == 3 || id == 4)
             return {"is_mystery", true, true};
     } else if (schema == Schema::Anon) {
         if (id == 5)
@@ -133,6 +134,7 @@ bool parse(QByteArrayView bytes, Schema schema, int depth, int &budget, QJsonObj
     protobuf::Reader reader{bytes, 0, budget};
     QSet<quint32> seen;
     QJsonArray gifts;
+    bool sawNonzeroBaseSlot = false;
     while (reader.offset < bytes.size()) {
         quint32 id, wire;
         if (!reader.next(id, wire))
@@ -152,6 +154,17 @@ bool parse(QByteArrayView bytes, Schema schema, int depth, int &budget, QJsonObj
             quint64 number;
             if (wire != 0 || !reader.varint(number) || number > quint64(std::numeric_limits<qint64>::max()))
                 return false;
+            if (schema == Schema::Base && spec.boolean) {
+                // 8.15 uses field 3 for the flag, 8.16 uses field 4. Either can arrive first.
+                // Assume canonical protobuf bools (0/1) and 24-bit RGB colors.
+                // Prefer masking if a color is 1, both slots are set, or the value is out of range.
+                if (number != 0) {
+                    if (number == 1 || number > 0xffffff || sawNonzeroBaseSlot)
+                        result.insert(QLatin1String(spec.name), true);
+                    sawNonzeroBaseSlot = true;
+                }
+                continue;
+            }
             if (spec.boolean)
                 value = number != 0;
             else
@@ -230,7 +243,8 @@ QJsonArray decodeGiftV2Payload(const QByteArray &payload) {
         data.insert("face", face);
         data.insert("sender_uinfo", user);
         data.insert("is_mystery", anonymous);
-        data.insert("guard_level", root.value("guard_level"));
+        if (!anonymous && root.contains("guard_level"))
+            data.insert("guard_level", root.value("guard_level"));
         if (!anonymous && root.contains("wealth_info"))
             data.insert("wealth_info", root.value("wealth_info"));
         if (!anonymous && root.contains("medal_info"))

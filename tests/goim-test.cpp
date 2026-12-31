@@ -95,11 +95,19 @@ int main(int argc, char **argv) {
     });
     int events = 0, refresh = 0;
     bool normalizedGift = false;
-    QObject::connect(&client, &GoimClient::events, [&](const QJsonArray &a) { events += a.size();
-                         for (const auto &item : a) {
-                             const auto event = item.toObject();
-                             if (event.value("cmd") == "SEND_GIFT" && event.value("data").toObject().value("giftName") == "test") normalizedGift = true;
-                         } });
+    QObject::connect(&client, &GoimClient::events, [&](const QJsonArray &batch) {
+        events += batch.size();
+        for (const auto &item : batch) {
+            const auto event = item.toObject();
+            const auto data = event.value("data").toObject();
+            if (event.value("cmd") == "SEND_GIFT" && data.value("giftName") == "test") {
+                check(data.value("is_mystery").toBool() && data.value("uid").toInteger() == 0 &&
+                          !QJsonDocument(event).toJson().contains("private"),
+                      "V2 sender identity is removed before UI delivery");
+                normalizedGift = true;
+            }
+        }
+    });
     QObject::connect(&client, &GoimClient::tokenRefreshRequested, [&] { ++refresh; });
     client.setContext(123, 456, "synthetic-token", "127.0.0.1", server.serverPort(), "synthetic-buvid");
     check(waitFor([&] { return server.hasPendingConnections(); }), "worker TCP connection");
@@ -120,8 +128,8 @@ int main(int argc, char **argv) {
     check(sent[0].operation == 7 && sent[0].version == 1 && sent[0].sequence == 1 &&
               login.value("protover").toInt() == 3 && !uuid.isEmpty(),
           "auth protocol fields");
-    check(login.value("build").toInt() == 11311 && login.value("version_name").toString() == "8.15.0.11311",
-          "8.15 client profile on initial login");
+    check(login.value("build").toInt() == 11860 && login.value("version_name").toString() == "8.21.0.11860",
+          "8.21 client profile on initial login");
     peer->write(GoimCodec::frame(5, 1, "{\"cmd\":\"WARNING\",\"msg\":\"before auth\",\"roomid\":456}"));
     peer->write(GoimCodec::frame(8, 1, "{\"code\":0}"));
     peer->write(GoimCodec::frame(3, 1, QByteArray::fromHex("0000002a")));
@@ -147,7 +155,8 @@ int main(int argc, char **argv) {
           "heartbeat after integer-second gap greater than twenty");
     check(sent[2].operation == 2 && sent[2].body.isEmpty() && sent[2].sequence == 3,
           "empty heartbeat and sequence");
-    const auto giftPayload = QByteArray::fromHex("58015210080112047465737418024204676f6c64");
+    // Google Protobuf fixture: sender UID 42, name "private", Base field 4 true, no color or anon object.
+    const auto giftPayload = QByteArray::fromHex("5210080112047465737418024204676f6c6458017a0f082a120b0a07707269766174652001");
     QJsonObject giftEvent{{"cmd", "SEND_GIFT_V2"}, {"data", QJsonObject{{"pb", QString::fromLatin1(giftPayload.toBase64())}}}};
     peer->write(GoimCodec::frame(5, 4, QJsonDocument(giftEvent).toJson(QJsonDocument::Compact)));
     check(waitFor([&] { return normalizedGift; }), "worker normalizes Gift V2 before UI delivery");
