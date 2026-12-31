@@ -59,8 +59,8 @@ struct RoomInfo {
 struct LiveSession { qint64 roomId = 0; QString server; QString key; };
 
 namespace protocol {
-inline constexpr char ClientVersion[] = "8.15.0.11311";
-inline constexpr int ClientBuild = 11311;
+inline constexpr char ClientVersion[] = "8.21.0.11860";
+inline constexpr int ClientBuild = 11860;
 
 // Byte ordering is unsigned and takes place BEFORE percent encoding.
 struct ByteLess { bool operator()(const QByteArray &, const QByteArray &) const; };

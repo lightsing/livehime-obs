@@ -7,7 +7,14 @@ The input binary SHA-256 is recorded in the serialization fixture. Tests compare
 C++ output to those stored bytes rather than generating expectations with the new
 implementation. No cookie, key, or account in these files is real.
 
-`request-vectors-8.15.json` covers the current client's title, start and stop
+`request-vectors-8.21.json` covers the 8.21.0.11860 HTTP profile. The 8.20
+and 8.21 request builders retain the title, start and stop field layout.
+An independent Python implementation using urllib and hashlib first reproduced
+the three 8.15 vectors byte for byte, then generated the 8.21 expectations
+with build 11860. The comparison uses synthetic inputs and does not establish
+server acceptance.
+
+`request-vectors-8.15.json` preserves the previous profile's title, start and stop
 requests. It uses the same synthetic inputs with version 8.15.0.11311 and build
 11311. A separate Python calculation reproduced all three historical vectors
 before calculating the new URLs, bodies and signed input bytes. The request

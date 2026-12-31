@@ -25,7 +25,7 @@
       </nav>
       <div class="nav-actions">
         <a class="btn btn-ghost" href="https://github.com/lightsing/livehime-obs" target="_blank" rel="noopener">GitHub</a>
-        <a class="btn btn-primary" href="https://github.com/lightsing/livehime-obs/releases/tag/v0.4.13" target="_blank" rel="noopener">v0.4.13 发布页</a>
+        <a class="btn btn-primary" href="https://github.com/lightsing/livehime-obs/releases/tag/v0.4.14" target="_blank" rel="noopener">v0.4.14 发布页</a>
         <button class="nav-toggle" id="navToggle" type="button" aria-label="展开导航">菜单</button>
       </div>
     </div>
@@ -55,7 +55,7 @@
         <div class="section-header">
           <span class="section-tag">Architecture</span>
           <h2>开播状态机、协议对齐与安全隔离</h2>
-          <p>当前版本沿用 v0.2.4 对直播姬 <strong>8.15.0.11311</strong> 的协议适配，并在客户端会话、网络通道与 OBS 宿主运行库三个层面实施隔离。</p>
+          <p>直播请求和弹幕认证使用直播姬 <strong>8.21.0.11860</strong> 的版本标识。插件兼容新旧礼物匿名标记，开播前也会检查多封面要求。</p>
         </div>
 
         <div class="steps-grid">
@@ -66,7 +66,7 @@
           </div>
           <div class="step-card">
             <div class="step-num">02 · 协议与签名对齐</div>
-            <h3>8.15.0.11311 与 traceid</h3>
+            <h3>8.21.0.11860 与 traceid</h3>
             <p>身份校验与直播请求按各自签名合同分离（<code>appkey/platform/ts</code> 与直播参数），开播请求携带独立生成的 UUIDv4 + 毫秒时间 <code>client_traceid</code> 请求头。</p>
           </div>
           <div class="step-card">
@@ -181,7 +181,7 @@ Set-Location livehime-obs
               </div>
               <pre id="techTestSnippet">.\scripts\build.ps1 -DependenciesRoot D:\path\to\deps -SkipBootstrap
 ctest --test-dir build -C RelWithDebInfo --output-on-failure
-.\scripts\test-installer.ps1 -InstallerPath dist\livehime-obs-0.4.13-windows-x64-setup.exe</pre>
+.\scripts\test-installer.ps1 -InstallerPath dist\livehime-obs-0.4.14-windows-x64-setup.exe</pre>
             </div>
           </div>
         </div>

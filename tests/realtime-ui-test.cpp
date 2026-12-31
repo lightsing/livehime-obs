@@ -132,6 +132,12 @@ static void settle(int milliseconds = 80) {
     QTimer::singleShot(milliseconds, &loop, &QEventLoop::quit);
     loop.exec();
 }
+// Chat rebuilds on a timer. A fixed delay can expire before the model is populated.
+static void waitForRows(const QAbstractItemModel *model, int count) {
+    QDeadlineTimer deadline(2000);
+    while (model->rowCount() < count && !deadline.hasExpired())
+        settle(10);
+}
 static void check(bool ok, const char *m) {
     if (!ok) {
         std::cerr << m << '\n';
@@ -539,8 +545,8 @@ static void checkDanmakuFeedback(LiveController &controller) {
     events.append(message(QStringLiteral("小岛电台"), QStringLiteral("谢谢！"), {{"show_reply", true}, {"reply_uname", "小鱼"}}));
     events.append(QJsonObject{{"cmd", "INTERACT_WORD"}, {"data", QJsonObject{{"msg_type", 2}, {"uname", "青柠_Tsing"}}}});
     service.events(events);
-    settle();
     auto *chat = dock->findChild<QListView *>("messageHistory");
+    waitForRows(chat->model(), 26);
     auto *activity = dock->findChild<QListView *>("antiHistory");
     auto *row = dock->findChild<QWidget *>("danmakuInputRow");
     auto *input = dock->findChild<QLineEdit *>("danmakuInput");
@@ -812,8 +818,10 @@ static void checkThemeChanges(LiveController &controller) {
     auto *history = dock->findChild<QListView *>("entry-history-list");
     auto *rank = windows.dockWidget(1)->findChild<QListView *>("audienceRanking");
     room.events({QJsonObject{{"cmd", "SEND_GIFT"}, {"data", QJsonObject{{"uname", "viewer"}, {"giftName", "flower"}, {"num", 1}}}}});
-    settle();
-    QPersistentModelIndex gift(chat->model()->index(0, 0));
+    waitForRows(chat->model(), 1);
+    const QPersistentModelIndex gift(chat->model()->index(0, 0));
+    const auto originalText = gift.data().toString();
+    check(gift.isValid() && originalText.contains("flower"), "gift rendered before changing the theme");
     auto apply = [&](QColor window, QColor base, QColor ink, QColor primary) {
         auto p = original;
         p.setColor(QPalette::Window, window);
@@ -838,7 +846,7 @@ static void checkThemeChanges(LiveController &controller) {
               colors.contrast(colors.entryStart, colors.card) >= 4.5 &&
               colors.contrast(colors.badgeText(colors.badge(primary)), colors.badge(primary)) >= 4.5,
               "gift, orange follow, entry and badge lettering stays readable with the new host palette");
-        check(gift.isValid() && chat->model()->rowCount() == 1,
+        check(gift.isValid() && chat->model()->rowCount() == 1 && gift.data().toString() == originalText,
               "theme changes preserve existing messages and model indices");
         return colors.accent;
     };
@@ -881,7 +889,7 @@ static void checkInlineGift(LiveController &controller) {
     service.events({chat(QStringLiteral("阻星_SunAster"), QStringLiteral("王离哥哥今天又在夺舍谁🐱"), 29, 3),
                     chat(QStringLiteral("空明AvA"), QStringLiteral("可惜"), 24, 9), sendGift(gift), sendGift(gift),
                     chat(QStringLiteral("小海"), QStringLiteral("收到了"), 12, 7)});
-    settle();
+    waitForRows(model, 4);
     const auto index = model->index(2);
     const auto expected = QStringLiteral("[荣耀 42] [Healli 16] ") + name + QStringLiteral(" 投喂 人气票 🎁");
     const auto spans = index.data(DisplayListModel::ChatSpansRole).value<QList<ChatSpan>>();
@@ -953,7 +961,7 @@ static void checkInlineGift(LiveController &controller) {
     gift.insert("tid", "anonymous");
     gift.insert("num", 3);
     service.events({sendGift(gift)});
-    settle();
+    waitForRows(model, 5);
     const auto anonymous = model->index(4);
     check(anonymous.data().toString() == QStringLiteral("神秘用户 投喂 人气票 🎁 ×3") &&
           !anonymous.data(DisplayListModel::SenderRole).isValid(), "multi-gift count remains visible without exposing anonymous badges");
@@ -1022,7 +1030,7 @@ static void checkDanmakuEmotes(LiveController &controller) {
     meta.append(QJsonObject{{"extra", QString::fromUtf8(QJsonDocument(extra).toJson(QJsonDocument::Compact))},
                             {"user", QJsonObject{{"base", base}}}});
     service.events(QJsonArray{QJsonObject{{"cmd", "DANMU_MSG"}, {"info", QJsonArray{meta, body, QJsonArray{123, user}}}}});
-    settle();
+    waitForRows(view->model(), 1);
     const auto row = view->model()->index(0, 0);
     const auto text = row.data().toString();
     const auto spans = row.data(DisplayListModel::EmotesRole).value<QList<DanmakuEmote>>();

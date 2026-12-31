@@ -63,7 +63,9 @@ void protocolVectors()
                            QByteArray::fromHex(row.value(QStringLiteral("right_hex")).toString().toLatin1())) ==
                   row.value(QStringLiteral("less")).toBool(), "original unsigned comparator");
     }
-    const auto requests = fixture(QStringLiteral("request-vectors-8.15.json")).value(QStringLiteral("results")).toArray();
+    const auto profile = fixture(QStringLiteral("request-vectors-8.21.json"));
+    check(profile.value("profile").toString() == p::ClientVersion, "request vectors match advertised client version");
+    const auto requests = profile.value(QStringLiteral("results")).toArray();
     check(requests.size() == 3, "current profile has title, start and stop vectors");
     const auto startedAt = QDateTime::fromMSecsSinceEpoch(1700000000123LL);
     for (const auto &value : requests) {
@@ -76,9 +78,9 @@ void protocolVectors()
         else if (operation == QStringLiteral("stop")) request = p::stop(12345, "synthetic-csrf", 1700000000);
         else throw std::runtime_error("unexpected request vector operation");
         check(request.method == "POST", "request method");
-        check(request.url.toEncoded() == row.value(QStringLiteral("url")).toString().toUtf8(), "8.15 exact request URL");
-        check(request.body == row.value(QStringLiteral("body")).toString().toUtf8(), "8.15 exact request body");
-        check(request.signedBytes == row.value(QStringLiteral("signed_bytes")).toString().toUtf8(), "8.15 signed field snapshot");
+        check(request.url.toEncoded() == row.value(QStringLiteral("url")).toString().toUtf8(), "8.21 exact request URL");
+        check(request.body == row.value(QStringLiteral("body")).toString().toUtf8(), "8.21 exact request body");
+        check(request.signedBytes == row.value(QStringLiteral("signed_bytes")).toString().toUtf8(), "8.21 signed field snapshot");
         if (operation == QStringLiteral("start")) {
             const QRegularExpression traceFormat(QStringLiteral(
                 R"(^PC_LINK:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:1700000000123$)"));
@@ -167,6 +169,23 @@ void responseFixtures()
     auto pre = p::mergePreLive(std::get<RoomInfo>(room), object(R"({"title":"Updated","cover":{"url":"https://i0.hdslb.com/bfs/live/cover.jpg","auditStatus":0},"audit_info":{"audit_title_status":1},"cover_title_start_live_intercept":{"need_intercept":true,"intercept_toast":"Wait for cover"}})"));
     check(std::holds_alternative<RoomInfo>(pre) && !std::get<RoomInfo>(pre).canLive &&
               std::get<RoomInfo>(pre).coverStatus == 0, "PreLive intercept and pending audit");
+    const auto multi = p::mergePreLive(std::get<RoomInfo>(room), object(
+        R"({"multi_cover_start_live_intercept":{"need_intercept":true,"intercept_toast":"Add covers","intercept_title":"Fallback"}})"));
+    check(std::holds_alternative<RoomInfo>(multi) && !std::get<RoomInfo>(multi).canLive &&
+              std::get<RoomInfo>(multi).blockMessage == "Add covers", "multi cover blocks independently");
+    const auto combined = p::mergePreLive(std::get<RoomInfo>(locked), object(
+        R"({"cover_title_start_live_intercept":{"need_intercept":true,"intercept_toast":"First"},"multi_cover_start_live_intercept":{"need_intercept":1,"intercept_title":"Second https://example.invalid/private"}})"));
+    check(std::holds_alternative<RoomInfo>(combined) && !std::get<RoomInfo>(combined).canLive &&
+              std::get<RoomInfo>(combined).blockMessage == QStringLiteral("Restricted；First；Second [链接]"),
+          "keep earlier blocks and sanitize the multi cover title");
+    const auto noBlock = p::mergePreLive(std::get<RoomInfo>(room), object(
+        R"({"multi_cover_start_live_intercept":{"need_intercept":false,"intercept_title":"Hint"}})"));
+    check(std::holds_alternative<RoomInfo>(noBlock) && std::get<RoomInfo>(noBlock).canLive,
+          "an informational cover message alone does not block");
+    const auto noText = p::mergePreLive(std::get<RoomInfo>(room), object(
+        R"({"multi_cover_start_live_intercept":{"need_intercept":true}})"));
+    check(std::holds_alternative<RoomInfo>(noText) && !std::get<RoomInfo>(noText).canLive &&
+              !std::get<RoomInfo>(noText).blockMessage.isEmpty(), "missing multi cover message still blocks");
     const auto httpCover = p::mergePreLive(std::get<RoomInfo>(room), object(R"({"cover":{"url":"http://i0.hdslb.com/bfs/live/cover.jpg","auditStatus":1}})"));
     check(std::holds_alternative<RoomInfo>(httpCover) &&
               std::get<RoomInfo>(httpCover).coverUrl == QUrl(QStringLiteral("https://i0.hdslb.com/bfs/live/cover.jpg")),
@@ -393,10 +412,10 @@ int main(int argc, char **argv)
               "anchor danmu GET exact common and credential scope");
         p::Params params = p::common(1700000000);
         params.erase("build"); params["room_id"] = "123"; params["user_type"] = "0"; params["is_anchor"] = "true";
-        check(query.endsWith("version=8.15.0.11311") && query.contains("sign=" + p::signature(params)), "danmu signs all business fields");
+        check(query.endsWith("version=8.21.0.11860") && query.contains("sign=" + p::signature(params)), "danmu signs all business fields");
         const QRegularExpression uaPattern(QStringLiteral(
-            R"(^LiveHime/8\.15\.0\.11311 os/Windows pc_app/livehime build/11311 osVer/\d+\.\d+\.\d+_[A-Za-z0-9_]+ arch/x64$)"));
-        check(uaPattern.match(QString::fromLatin1(p::userAgent())).hasMatch(), "8.15 Windows HTTP User-Agent");
+            R"(^LiveHime/8\.21\.0\.11860 os/Windows pc_app/livehime build/11860 osVer/\d+\.\d+\.\d+_[A-Za-z0-9_]+ arch/x64$)"));
+        check(uaPattern.match(QString::fromLatin1(p::userAgent())).hasMatch(), "8.21 Windows HTTP User-Agent");
         for (const auto &pair : QList<QPair<QString, QString>>{{"online_rank", "contribution_rank"}, {"online_rank", "entry_time_rank"},
             {"daily_rank", "today_rank"}, {"daily_rank", "yesterday_rank"}, {"weekly_rank", "current_week_rank"},
             {"weekly_rank", "last_week_rank"}, {"monthly_rank", "current_month_rank"}, {"monthly_rank", "last_month_rank"}, {"intimacy_rank", "intimacy_rank"}}) {
